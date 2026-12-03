@@ -28,7 +28,10 @@ ONTOLOGY_CONFIG = {
     },
 }
 
-DEFAULT_EVIDENCE_COLS = ["exp", "phylo", "curated"]
+POSITIVE_EVIDENCE_COLS = ["exp", "phylo", "curated"]
+NEGATIVE_EVIDENCE_COLS = ["exp_not", "phylo_not", "curated_not", "derived_not"]
+VALID_EVIDENCE_COLS = POSITIVE_EVIDENCE_COLS + NEGATIVE_EVIDENCE_COLS
+DEFAULT_EVIDENCE_COLS = POSITIVE_EVIDENCE_COLS
 
 
 @dataclass

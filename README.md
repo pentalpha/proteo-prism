@@ -14,7 +14,7 @@ Interpretador Python do projeto:
 
 - `bin/` — Scripts CLI executáveis e o pacote interno `bin/proteo_prism/`
 - `experiment_scripts/` — Scripts de alto nível que orquestram chamadas aos utilitários em `bin/`
-- `data/` — Dados locais baixados do PDDB 2 (`data/pddb2/*.parquet`), grafo GO (`data/go-basic.obo`) e tabela de Information Accretion (`data/go_ia.tsv`)
+- `data/` — Dados locais baixados do PDDB 2 (`data/pddb2/*.parquet`), grafo GO (`data/go-basic.obo`), tabela de Information Accretion (`data/go_ia.tsv`), datas de publicação Swiss-Prot (`data/swissprot_dates.parquet`) e mapeamento/clusters UniRef90 sem sequências (`data/swissprot_idmapping.parquet`, `data/uniref90_clusters.parquet`)
 - `external_tools/` — Ferramentas externas integradas (`external_tools/InformationAccretion`)
 - `knowledgebase/` — Artigos de referência (`articles/`) e código legado para consulta (`projects/`)
 - `outputs/` — Artefatos gerados (`go_clusterings/`, `splits/`, `experiments/`, `reports/`)
@@ -43,3 +43,17 @@ Saídas geradas em `outputs/go_clusterings/clustering-{MIN_PROTEINS}-{MIN_C_SIZE
 - `clustering_overview.png` — Mapa comparativo `Freq × IA` das ontologias avaliadas
 - `clustering_mf.png`, `clustering_bp.png`, `clustering_cc.png` — Mapas individuais `Freq × IA` e perfil de tamanho/IA por cluster
 - `clustered_terms.parquet` e `eligible_proteins.parquet` — Tabelas auxiliares em Parquet para consumo direto nas etapas seguintes
+
+### Amostragem temporal e divisão por homologia UniRef90 (Funcb)
+
+O script `experiment_scripts/generate_protein_split.sh` baixa/reutiliza os metadados de publicação Swiss-Prot e o arquivo `idmapping_selected.tab.gz` (cache em `/tmp/proteo_prism/idmapping_selected.tab.gz`, salvando apenas os registros Swiss-Prot filtrados em `data/`), realiza o *time-split* cronológico entre Treino e Teste e particiona o Treino em `N_SPLITS` folds disjuntos por cluster UniRef90 usando `StratifiedGroupKFold` (`scikit-learn`):
+
+```bash
+bash experiment_scripts/generate_protein_split.sh 0.10 5
+```
+
+Saídas geradas em `outputs/splits/protein_split-test_perc={TEST_PERC}-splits={N_SPLITS}-{DATE}/`:
+- `protein_splits.parquet` — Tabela completa por proteína (`id`, `partition`, `split_id`, `date_created`, `uniref90_id`, flags de presença em MF/BP/CC/DeepLoc e evidências negativas)
+- `train_ids.txt`, `test_ids.txt` e `split_0_ids.txt` .. `split_{N_SPLITS-1}_ids.txt` — Listas de IDs UniProt por partição
+- `split_summary.json` — Parâmetros, data de corte cronológico, contagens por ontologia/cluster e checagens de integridade (vazamento inter-fold = 0)
+- `split_mosaic.png` — Figura mosaico (Marimekko) explicando a composição funcional, o corte temporal Swiss-Prot e a distribuição dos clusters UniRef90 entre todas as partições
