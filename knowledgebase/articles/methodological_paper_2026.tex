@@ -1,0 +1,720 @@
+
+
+%=================================================================
+\documentclass[biology,article,submit,moreauthors]{Definitions/mdpi} 
+
+
+%=================================================================
+% MDPI internal commands - do not modify
+\firstpage{1} 
+\makeatletter 
+\setcounter{page}{\@firstpage} 
+\makeatother
+\pubvolume{1}
+\issuenum{1}
+\articlenumber{0}
+\pubyear{2026}
+\copyrightyear{2026}
+%\externaleditor{Firstname Lastname} % More than 1 editor, please add `` and '' before the last editor name
+\datereceived{ } 
+\daterevised{ } % Comment out if no revised date
+\dateaccepted{ } 
+\datepublished{ } 
+
+\Title{Effects of Evidence Representation, Pooling Strategies and Protein Language Models on Automated Function Prediction}
+
+% Author Orchid ID: enter ID or remove command
+\newcommand{\orcidauthorA}{0009-0001-1830-8965} % Add \orcidA{} behind the author's name
+\newcommand{\orcidauthorB}{0000-0003-3023-0117} % Add \orcidB{} behind the author's name
+\newcommand{\orcidauthorC}{0000-0002-2981-1291} % Add \orcidC{} behind the author's name
+
+% Authors, for the paper (add full first names)
+\Author{Pitágoras de Azevedo Alves Sobrinho $^{1}$\orcidA{}, Tetsu Sakamoto $^{1}$\orcidB{} and Wilfredo Figuerola Blanco $^{1,2,}$*\orcidC{}}
+% [REVIEW - Metadata & Affiliations]
+% - Check surname order for Prof. Wilfredo: here it is "Wilfredo Figuerola Blanco", whereas in bibliog.bib (de2025protein) and his institutional signature it appears as "Wilfredo Blanco Figuerola".
+% - Line below (\AuthorNames) still contains the MDPI template placeholder ("Firstname Lastname..."), which will appear in the compiled PDF metadata if not updated.
+% - In \address, "Post-graduate" -> "Postgraduate" (standard unhyphenated spelling).
+
+%\longauthorlist{yes}
+
+% MDPI internal command: Authors, for metadata in PDF
+\AuthorNames{Firstname Lastname, Firstname Lastname and Firstname Lastname}
+
+%\longauthorlist{yes}
+
+% Affiliations / Addresses (Add [1] after \address if there is only one affiliation.)
+\address{%
+$^{1}$ \quad Bioinformatics Post-graduate Program, Digital Metropolis Institute, Federal University of Rio Grande do Norte; bioinfo@imd.ufrn.br\\
+$^{2}$ \quad State University of Rio Grande do Norte; natal@uern.br}
+
+% Contact information of the corresponding author
+\corres{Correspondence: wilfredoblanco@uern.br}
+
+\abstract{Constrained by the scarcity of explicit negative annotations, Automated Function Prediction (AFP) of proteins inherently faces a positive-unlabeled learning problem. This scarcity has led to the widespread adoption of a Closed World Assumption (CWA), which conflicts with the Open World Assumption (OWA) underlying the Gene Ontology (GO). To investigate how evidence representation, sequence pooling, and encoder selection affect AFP, we generated embeddings for all 574,627 UniProtKB/Swiss-Prot proteins across 13 open-weight Protein Language Models (PLMs) from four families. These representations, alongside evidence-grouped GO annotations, were made available as Release 2 of the Protein Dimension DB, a data lake for protein representation learning. Benchmarking across GO classification tasks demonstrated that explicitly modeling unknown functions and heterogeneous evidence types substantially improves AFP. Specifically, our proposed soft labeling strategy, combining evidence-weighted annotations with conditional and randomly sampled virtual negatives, shows that OWA-oriented models can match classic CWA-trained baselines on CWA metrics while outperforming them on OWA metrics. Regarding sequence aggregation, PoolPaRTI outperformed classical pooling functions such as mean pooling, with composite concatenations yielding additional task-dependent gains. Finally, PLM comparisons show that larger models do not consistently improve performance; within several families, smaller variants outperformed or matched larger counterparts with lower computational overhead.}
+
+\keyword{automated function prediction; protein language models; Gene Ontology; open world assumption; soft labeling; positive-unlabeled learning; sequence pooling; protein representation learning}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\begin{document}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\section{Introduction}
+
+Tens of thousands of distinct proteins are produced by the human body, each composed of an amino acid sequence that determines its three-dimensional structure and, ultimately, its function \cite{verli2014bioinformatica}. Unraveling protein function is essential for understanding the fundamental mechanisms of life. This great challenge has been the focus of many research groups, which led to the creation of competitions such as the Critical Assessment of Function Annotation (CAFA) \cite{friedberg2023cafa}. In CAFA, the task of Automated Function Prediction (AFP) is formulated as, given protein sequences, performing the prediction of Gene Ontology (GO) terms \cite{go2026}. This includes the prediction of the protein's Molecular Function (MF), Biological Process (BP) and Cellular Component (CC).
+
+In this work, we empirically explore several strategies for representing proteins and the evidence associated with their functions, measuring their impacts on the performance of the AFP task. To this end, we generated fixed-length embeddings for all UniProtKB/Swiss-Prot proteins using the main Protein Language Models (PLMs) and published them as Release 2 of the Protein Dimension DB (PDDB) \cite{de2025protein}, a data lake for protein representation learning. We begin by discussing the main challenges in AFP, followed by an overview of the current state of the art in the field. We then present our methodology, results, and conclusions.
+
+\subsection{Main Challenges in Automated Function Prediction}
+
+Protein structures are the richest source of information that could be used to infer protein functions. Recent breakthroughs have greatly advanced the task of predicting protein structures from sequences \cite{jumper2021highly, mansoor2022accurate}. However, AlphaFold and similar structure prediction models are computationally expensive to run, requiring high computing resources and specialized hardware \cite{lee2022comparative}, thus making them impractical for many research groups.
+
+The task is also complicated by the hierarchical, multilabel nature of GO and a severe class imbalance: most functions are associated with very few proteins, resulting in extremely sparce positive signals for the vast majority of GO terms \cite{vu2021protein,tiittanen2022optimizing}. Consequently, current computational tools often struggle with low precision or sensitivity \cite{friedberg2023cafa,ramola2026state}, especially for the prediction of BP, which has the most terms, and for proteins belonging to poorly characterized families \cite{heinzinger2022speak,jeffery2023current}.
+
+Furthermore, the available annotations used as ``ground truth'' for training and evaluating models are not all equal. The assignment of GO terms to proteins in databases such as UniProtKB-GOA \cite{huntley2015goa} is accompanied by evidence codes that indicate the underlying methodology used to infer the functional annotation. These include experimental evidence, phylogenetically inferred annotations, manually curated statements, annotations inferred through computational analyses, and those generated automatically via electronic pipelines. Consequently, AFP projects must reconcile evidence coming from very different methods, which have very different levels of reliability and accuracy.
+
+\subsection{Protein Language Models: The Engine Behind the Latest Advances in Function Prediction}
+
+With the success of the Transformer-based \cite{vaswani2017attention} large language models in natural language processing (NLP), researchers have been using this same architecture for protein sequences, modeling them as a language where the alphabet is composed of the standard amino acids. Given a protein sequence, these protein language models can encode numerical representations (embeddings) for each amino acid (token-level representation) or for the entire sequence (sequence-level representation). These embeddings can then be used for several downstream tasks, such as protein function prediction. A key advantage of PLMs is that they are single-sequence models, avoiding the time-consuming database searches and multiple sequence alignments required by structure predictors such as AlphaFold 2 and RoseTTAFold \cite{jumper2021highly,lee2022comparative,mansoor2022accurate}.
+
+There are many small PLM options available with fewer than 2 billion parameters \cite{wang2025comprehensive}, which makes them suitable for use on standard hardware. Previous works have pointed out that these protein encoders do not need to scale as much as models for human languages (commonly referred as LLMs) to achieve good performance \cite{fournier2024protein,vieira2025medium}. This is due to the distinct evolutionary nature of biological sequences and the limitations of the masked language modeling training objective. Extreme parameter scaling causes overly large models to overfit by strictly memorizing specific target training sequences rather than learning functionally valid sequence variations (consensus synonyms). Consequently, careful curation of training data - such as preserving natural redundancy to better represent the biological fitness landscape - has been shown to be vastly more effective for maximizing model performance than simply increasing parameter count \cite{fournier2024protein}.
+
+In the latest editions of the CAFA challenge, all the top-ranking teams have been using PLMs as part of their solutions \cite{friedberg2023cafa,cafa6}. The protein embeddings are being used as base inputs for a diverse range of machine learning models, such as regular deep neural networks, graph neural networks, Gradient Boosting Decision Trees (GBDTs) and linear regression models \cite{chervov2024protboost, chua2024protgoat}.
+
+\subsubsection{Embedding Pooling Methods}
+
+To convert the token embeddings into a single vector that represents the entire sequence, different pooling strategies can be used. The most common one is mean pooling, where the token embeddings are averaged. But there are other strategies available, such as max pooling, L2 normalization pooling and softmax pooling. 
+
+Several recent works have developed new pooling strategies that were designed specifically for the results of PLMs. One of them is PoolPaRTI \cite{poolparti2025}, which uses Google's PageRank algorithm to calculate weights for each token, using the attention scores as ``connections''. Another is the approach by NaderiAlizadeh \& Singh \cite{NaderiAlizadeh2026}, which uses optimal transport to derive query protein embeddings that are geometrically informed by homologous sequence embeddings. The choice of pooling strategy can have a significant impact on the performance of the model, but this has not been extensively studied in the context of function prediction.
+
+\subsection{Closed World and Open World Assumptions}
+
+A fundamental challenge in AFP is interpreting the absence of a GO annotation. Because only a subset of positive cases is known and very few confirmed negative cases exist \cite{dessimoz2013cafa,warwick2020benchmarking}, AFP models inherently face a positive-unlabeled learning problem. Many computational approaches introduce negative examples by treating unannotated protein-GO term pairs as definitive negative, adopting a computationally convenient but biologically flawed Closed World Assumption (CWA). This is the case in the CAFA challenge itself \cite{ramola2026state}, which has become the gold standard for AFP evaluation. However, GO annotations are explicitly designed under an Open World Assumption (OWA) \cite{thomas2012use}. Under the OWA, the absence of an annotation does not imply the absence of the function; it often merely reflects incomplete experimental characterization or a delay in database curation \cite{thomas2012use}. Consequently, a lack of positive evidence must not be conflated with evidence of absence.
+
+This mismatch has profound consequences for both training and model evaluation. When unannotated pairs are treated as definitive negatives, genuine but undiscovered functions may be incorrectly penalized as false positives. This systematic evaluation bias was highlighted as early as 2013 in critiques of the CAFA challenge, where Dessimoz et al. argued that the benchmark's primary metrics failed to account for the OWA, leading to a systematic overestimation of false-positive rates and an underestimation of model precision \cite{dessimoz2013cafa}. To meaningfully falsify computational predictions, they advocated for the usage of explicit negative annotations \cite{dessimoz2013cafa} (designated by the \texttt{NOT} qualifier in GO). Despite these early warnings, the problem remains largely untackled due to the severe scarcity of explicit negative data. Dessimoz et al. initially observed that less than 0.5\% of experimental annotations were negative \cite{dessimoz2013cafa}, and years later, Warwick and Dessimoz reported that still only 2.5\% of experimentally annotated proteins possessed a negatively qualified GO term \cite{warwick2020benchmarking}. Extreme taxonomic annotation bias further compounds the issue, with over 80\% of directly supported experimental GO annotations concentrated in just seven species \cite{warwick2020benchmarking}, meaning that for most organisms, the absence of an annotation almost certainly reflects a lack of characterization rather than a true negative.
+
+While some studies have attempted to generate robust negative datasets to establish OWA-compliant frameworks \cite{youngs2014negative,fu2016neggoa,warwick2020benchmarking}, these resources have seen surprisingly low adoption in the AFP community and are rarely utilized during model training \cite{makrodimitris2020automatic}. Because ignoring the OWA during testing continues to yield misleading performance evaluations \cite{makrodimitris2020automatic}, there is a critical need to explore alternative strategies for handling missing or uncertain functional evidence. The following subsections examine modern approaches to address this gap, including explicit negative annotations, conditional negatives, random negative sampling and soft labeling.
+
+\subsubsection{Negative Annotations}
+
+To overcome the limitations of the classic CWA and truly support OWA models, it is crucial to source robust negative annotations. The Warwick and Dessimoz study \cite{warwick2020benchmarking} addressed this critical gap by introducing an OWA-compliant benchmark that significantly expanded the availability of negative annotations. By deriving negative statements from expert-curated annotations of protein families mapped across phylogenetic trees, their approach successfully generated a balanced set of positive and negative annotations. This phylogenetic derivation not only increased the sheer volume of available negatives but also substantially raised their average information content, providing a more rigorous, OWA-compliant framework for training and evaluating AFP methods. A combination of these derived negatives with the existing explicit negatives from UniProtKB-GOA has the potential to significantly improve the performance of AFP models.
+
+\subsubsection{Conditional Negatives}
+
+In the 6th CAFA challenge \cite{cafa6}, two of the top-performing teams (\textit{protein\_team} and \textit{yuanlao153}) used a methodology that can be described as "Conditional Negatives". The objective of this approach was to: 1) handle the extreme positive / negative imbalance present in the CAFA CWA approach; 2) enable the inclusion of Not-a-Number (NaN) values during the training process to represent the unknown.
+
+Just like on other solutions which treat AFP as a multilabel classification problem, the objective of the models is to predict a matrix of labels, where each row corresponds to a protein and each column to a GO term. When a protein-GO pair has sufficient positive evidence, it is marked as a one. But unlike in other solutions, not all protein-GO pairs without positive evidence are treated as zeros in the matrix of labels. These solutions propose an additional condition to consider them as zeros: there must be at least one parent GO term with positive evidence. All other protein-GO terms are treated as NaN values. This means that the zeros ``surround'' the ones, marking the limit of the universe of known functions. 
+
+Given a generic term A and a more specific child term B, this approach assumes that if A is confirmed while B remains unannotated, then the protein does not have the more specific function B. However, it is entirely possible for the experiments on the functions of A to have been too generic, unable to explore B. Therefore, this modeling still has characteristics of the closed world assumption. Yet, since it considers the protein's entire annotation hierarchy when making decisions to assume negatives and includes the unknown concept through NaN values, it is a step towards models more aligned with the open world assumption.
+
+These models with conditional labeling for negatives were not employed alone by the teams. In addition, they also trained models following the standard CWA approach, whose results were stacked using a Graph Convolutional Network \cite{yuanlao153_cafa6_3rd_2026}. This may mean that such models are not yet mature enough to be used alone, which encourages further investigation on their performance.
+
+\subsubsection{Random Negative Sampling}
+
+In machine learning formulations dealing with extreme sparsity, treating the entire unannotated space as a definitive negative introduces severe bias. Instead, sampling pseudo-negatives from the unannotated ``background'' provides a statistically sound method to approximate a negative class distribution \cite{youngs2014negative}. While conditional negatives select these pseudo-negatives based on the GO hierarchy, they can also be sampled randomly.
+
+To balance the training dataset without artificially skewing the validation metrics, we employed a Random Negative Sampling (RNS) strategy. This statistical technique, originally popularized in representation learning and NLP \cite{mikolov2013efficient,yang2024does}, involves randomly sampling a subset of unannotated terms and artificially assigning them as negative examples (0.0). By imputing these random false values exclusively during the training phase, the model is exposed to a sufficient volume of negative signals to prevent overprediction, while the integrity of the OWA is strictly preserved during validation.
+
+\subsubsection{Soft Labeling}
+
+Some studies have also questioned representing annotations strictly as binary zeros or ones. Llewellyn and Eisenberg \cite{llewellyn2008annotating} used linked proteins to estimate confidence rates for different types of GO evidence. In their analysis, traceable author statements, molecular profiles, direct assays and genetic interactions were the most trustworthy types of evidence. Sequence similarity and reviewed computational analysis showed less confidence, with expression profiles ranking lowest.
+
+Meanwhile, the software Blast2GO has default weights for each evidence code \cite{gotz2008high}. The highest score (1.0) is given to direct assays, mutant phenotypes, genetic interactions, physical interactions and expression patterns. Annotations inferred by curators or author statements, sequence/structural similarity and reviewed computational analysis represent the next tier, with a 0.9 score. Figure \ref{fig_lig1_ann} illustrates how the annotation of a protein with different evidence codes could be treated using a ``Classic'' CWA approach, Conditional Negatives or Weighted Labels (soft labeling).
+
+\begin{figure}[H]
+\isPreprints{}{% This command is only used for ``preprints''.
+\begin{adjustwidth}{-\extralength}{0cm}
+\centering
+} % If the paper is ``preprints'', please uncomment this parenthesis.
+\includegraphics[width=18cm]{figs/lib1\_bp.drawio.png}
+\isPreprints{}{% This command is only used for ``preprints''.
+\end{adjustwidth}
+} % If the paper is ``preprints'', please uncomment this parenthesis.
+\caption{Biological Processes of protein P18858 (DNA ligase 1 from \textit{Homo sapiens}), using different evidence representation approaches for machine learning. This is a simplified GO graph, with some terms omitted for brevity. Very long GO term names have been truncated. Annotations extracted from UniProtKB-GOA \cite{huntley2015goa}.\label{fig_lig1_ann}}
+\end{figure}
+
+Currently, the CAFA evaluation pipeline only considers experimental evidence codes, all of which are given the same value \cite{cafa6,friedberg2023cafa}. This heavily limits the amount of training data available for validation and training. The creation of a weighting scheme for treating the different evidence codes has the potential to significantly expand the size of training datasets and improve the performance of AFP models, as it would allow the inclusion of a much larger number of annotations that are currently being ignored. Beyond just increasing the volume of data, it could also allow for more nuanced predictions that better reflect the biological reality of different evidence types.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Materials and Methods}
+
+\subsection{Annotation Sources}
+
+GO annotations of UniProtKB/Swiss-Prot proteins were obtained from the UniProtKB-GOA \cite{huntley2015goa} database. The GO evidence codes were then categorized into specific groups based on their source and reliability (Table \ref{tab1}).
+
+\begin{table}[H]
+\caption{List of GO evidence code groups \label{tab1}}
+\centering
+\begin{adjustwidth}{-\extralength}{0cm}
+\begin{tabularx}{\fulllength}{ccc}
+\toprule
+\textbf{Evidence Group} & \textbf{Evidence Codes} & \textbf{Description} \\ \hline
+Experimental            & \begin{tabular}[c]{@{}c@{}}EXP, IDA, IPI, IMP, IGI, IEP,\\ HTP, HDA, HMP, HGI, HEP\end{tabular} & \begin{tabular}[c]{@{}c@{}}This group contains highly reliable annotations derived directly\\ from \textit{in vivo} or \textit{in vitro} laboratory experiments and\\ high-throughput assays.\end{tabular}                             \\
+\midrule
+Phylogenetic            & IBA, IBD, IKR and IRD                                                                           & \begin{tabular}[c]{@{}c@{}}This category relies on evolutionary relationships. Functions\\ are inferred from the biological aspects of ancestors and\\ descendants or by rapid functional divergence.\end{tabular}   \\
+\midrule
+Curated                 & IC and TAS                                                                                      & \begin{tabular}[c]{@{}c@{}}This group encompasses annotations manually reviewed by\\ human experts or traced to literature, including Inferred by\\ Curator (IC) and Traceable Author Statements (TAS).\end{tabular} \\
+\midrule
+Derived Nots            & (does not apply)                                                                                                 & The "NOT" annotations from the Warwick 2020 database \cite{warwick2020benchmarking}.                                                                                                                                                                        \\
+\midrule
+Computational           & \begin{tabular}[c]{@{}c@{}}ISS, ISO, ISA, ISM, \\ IGC and RCA\end{tabular}                      & \begin{tabular}[c]{@{}c@{}}These annotations are inferred through \textit{in silico} computational\\ analyses, such as sequence similarity or structural modeling.\end{tabular}                                               \\
+\midrule
+Electronic              & IEA                                                                                             & \begin{tabular}[c]{@{}c@{}}Represents annotations inferred using electronic annotation\\ software, which are generated automatically without manual\\ curation.\end{tabular}                                         \\ \hline
+\end{tabularx}
+\end{adjustwidth}
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\noindent{\footnotesize{Based on the official guide to GO evidence codes and the its official grouping (\url{https://geneontology.org/docs/guide-go-evidence-codes/}). The original "Author statement" and "Curator Statement" groups have been merged into a single "Curated" group in this study. The following evidence codes were not included: Non-traceable Author Statement (NAS) and No biological Data available (ND).}}
+\end{table}
+
+During evaluation, these evidence groups follow a strict hierarchy of importance - prioritizing direct experimental evidence over phylogenetic, curated, derived, computational, and electronic inferences (in this order). This order was used to remove redundancies, because the same protein can have the same annotation coming from different evidence groups. Furthermore, each group contains both positive and negative statements (e.g. ``Protein A is NOT associated with Process X''), with the exception of the ``Derived NOTs'' group which contains only negative statements.
+
+The computational and electronic annotations come from various software tools. The main objective of the present study is to compare different strategies and models for AFP, so using these could result in an unfair comparison between different methods, which could bias the evaluation process. Because of this, the two groups were not included for training or validation.
+
+In addition to labels from GO's Molecular Function, Biological Process and Cellular Component graphs, we also included labels from the DeepLoc 2.1 dataset \cite{odum2024deeploc}. This includes annotations for both subcellular locations and membrane protein types, curated from Swiss-Prot by the authors. Both were merged into a single multilabel classification dataset, including the following 15 categories for the proteins (which can be True or False): Membrane, Cytoplasm, Nucleus, Extracellular, Cell membrane, Mitochondrion, Plastid, Endoplasmic reticulum, Lysosome/Vacuole, Golgi apparatus, Peroxisome, Peripheral, Transmembrane, Lipid anchor and Soluble.
+
+\subsection{Dataset Generation}
+
+The dataset generation procedure is separated into three Nextflow pipelines \cite{langer2025empowering}: the data collection pipeline, the inference pipeline and the dataset export pipeline. The data collection starts with obtaining the GO graph, GO annotations from the UniProtKB-GOA \cite{huntley2015goa} database and obtaining taxonomic information from Taxallnomy \cite{sakamoto2021taxallnomy}. The protein sequences from UniProtKB/Swiss-Prot \cite{boutet2008uniprot} are then downloaded and processed to avoid very long sequences. Since both VRAM usage and processing requirements increase with sequence length, some very long sequences have to be truncated to allow embedding generation on limited hardware. For these datasets, we reduced sequences longer than 1,800 amino acids. Sequences longer than this were represented by the first 900 and the last 900 amino acids, concatenated together. The collection ends with the parsing of the UniProtKB-GOA annotations, keeping only Swiss-Prot annotations and saving them separated by evidence group.
+
+Since most of the available GPUs were not compatible with the Brain Float16 format \cite{kalamkar2019studybfloat16deeplearning}, the embeddings were computed using Float32 precision. Even though the pipeline was used on machines with over 200 GB of DRAM, it was not feasible to save the embeddings into single files including all proteins and all pooling methods. This was solved by using the Parquet \cite{vohra2016apache} data format, which allows treating chunked files as a single indexed dataset, to store the embeddings of each PLM as individual datasets. In addition, it also saves the dataset with good levels of compression and provides easy integration with the HuggingFace platform, where the datasets were exported to.
+
+\subsection{Evaluation Metrics}
+
+To evaluate the parameter optimization and rank the models, we combined a selection of established evaluation metrics to compute a final sorting score. The metrics were divided into two categories to capture both the traditional CWA performance and the robustness of the models under the OWA framework.
+
+\subsubsection{CWA Metrics}
+
+For the classic evaluation, we utilized standard metrics that treat unannotated terms as negative labels. The CWA Fmax was calculated according to the CAFA challenge definition \cite{piovesan2024cafa}, which computes a row-wise (protein-centric) maximum F-score across thresholds. In this calculation, the GO terms are weighted according to their Information Accretion (IA) to penalize the misprediction of highly specific biological functions. These weights were obtained from the CAFA 6 dataset \cite{cafa6}. 
+
+Since it is based on precision and recall, the calculation of Fmax considers True Positives (TP), False Positives (FP) and False Negatives (FN). True Negatives (TN) are not considered, which is why we also included a metric that utilizes all four quadrants of the confusion matrix: the Matthews Correlation Coefficient (MCC) metric \cite{chicco2023matthews}. Similarly to Fmax, MCC also measures the binary classification quality at an optimal threshold, with the final macro-average also weighted by the IA of each term to emphasize harder-to-predict categories. Because of the addition of IA weights, this will be referred to as the Weighted MCC metric.
+
+Fmax and MCC are threshold-centric metrics. To include a threshold-free metric, we calculated the Area Under the Precision-Recall Curve (AUPRC). It is a common metric for multilabel classification that is generally preferred for problems involving imbalanced learning \cite{saito2015}.
+
+\subsubsection{OWA Metrics}
+
+To accommodate datasets containing missing values (\textit{NaNs}), the ProtBoost framework introduced a masked variant of the Binary Cross Entropy (BCE) loss that strictly excludes \textit{NaNs} from the loss computation \cite{chervov2024protboost}. Inspired by this methodology, we implemented specialized evaluation metrics that similarly mask unannotated terms, facilitating a rigorous performance assessment under the OWA paradigm.
+
+The principal metric employed in the CAFA challenges is the Fmax score. However, applying this metric to datasets with masked \textit{NaNs} introduces significant computational challenges. The primary obstacle is the extreme imbalance between positive and negative annotations, as numerous GO terms possess very few or practically no explicit negative labels. Consequently, the detectable occurrences of FPs and TNs remain exceedingly low under both standard row-wise and column-wise averaging strategies. This sparsity means that many classes completely lack the detectable FPs necessary for a mathematically stable F1 score calculation. 
+
+To resolve this limitation, we applied a micro-averaging approach, wherein the confusion matrices across all columns are aggregated to form a single global confusion matrix.
+Because standard micro-averaging inherently biases the final score toward the most densely annotated terms, we also introduced a corrective weighting mechanism. 
+Prior to the global summation, our method creates a separate confusion matrix for each label (e.g., one confusion matrix for each GO term). 
+These label-specific TP, TN, FP and FN values are multiplied by an inverse weight. 
+This weight is calculated as inversely proportional to the total number of valid annotations for that specific term (1 divided by the total number of valid, non-NaN items in that column), thereby amplifying the relevance of sparsely annotated classes and reducing the relevance of very frequent classes. 
+After this weighting step, they are aggregated into a single confusion matrix and the final F1 of the threshold is computed as usual, ensuring a balanced evaluation.
+
+This Inverse-Weighted Micro Fmax will be referred to simply as the OWA Fmax, which has the following formal definition. Let $w_j$ be the weight of term $j$, $M$ be the total number of GO terms and $TP_j(\tau)$ be the count of TP of term $j$ at threshold $\tau$.The quantities $FP_j(\tau)$ and $FN_j(\tau)$ are similarly defined. The global, inverse-weighted precision ($Pr$) and recall ($Rc$) at threshold $\tau$ are computed by aggregating the weighted confusion matrix elements:
+
+\begin{equation}
+Pr(\tau) = \frac{\sum_{j=1}^{M} w_j TP_j(\tau)}{\sum_{j=1}^{M} w_j (TP_j(\tau) + FP_j(\tau))}
+\end{equation}
+
+\begin{equation}
+Rc(\tau) = \frac{\sum_{j=1}^{M} w_j TP_j(\tau)}{\sum_{j=1}^{M} w_j (TP_j(\tau) + FN_j(\tau))}
+\end{equation}
+
+Finally, the OWA Fmax is obtained by identifying the threshold $\tau$ that maximizes the harmonic mean of these global metrics:
+
+\begin{equation}
+OWA\_F_{max} = \max_{\tau} \left( \frac{2 \cdot Pr(\tau) \cdot Rc(\tau)}{Pr(\tau) + Rc(\tau)} \right)
+\end{equation}
+
+Since it includes TN in the formula, MCC can be more easily adapted to the OWA paradigm than Fmax. The only distinction between the CWA and the OWA versions of Weighted MCC is that \textit{NaN} values are masked out, only using the explicit annotations to constitute the confusion matrix.
+
+Our OWA implementation of AUPRC used the scikit-learn function \texttt{average\_precision\_score}, which is equivalent to a non-interpolated AUPRC \cite{scikit-learn}. By calling it with a \textit{NaN} mask, it becomes an OWA-aware version of AUPRC. To ensure mathematical validity, the function only evaluates classes that retain at least one positive and one explicit negative sample after masking.
+
+\subsubsection{Scoring System}
+
+Here, we mentioned six distinct metrics for AFP. Our final scoring system gives equal weight to all metrics. The CWA Score and the OWA Score are defined as averages of the three CWA metrics and of the three OWA metrics, respectively. The task-specific scores for MF, BP, CC and DeepLoc are calculated as averages of all six metrics. The Overall Score is defined as the average of the four task-specific scores.
+
+\subsection{Benchmarking AFP Methods and Models}
+
+Our workflow for benchmarking a certain method or model can be generalized as the following pipeline:
+
+\begin{enumerate}
+    \item Creation of targets matrix (Proteins $\times$ Labels)
+    \item Inference for calculating features
+    \item Creation of input matrix (Proteins $\times$ Features)
+    \item Training of model using input and targets matrix
+    \item Evaluation of model
+\end{enumerate}
+
+To create the targets matrix, we must choose an evidence representation strategy for the GO labels. Generating features requires selecting a encoding model to represent the proteins, and in the case of regular transformer models, it is necessary to select a pooling strategy to aggregate token-level representations into sequence representations (feature vectors). Finally, training a model requires selecting parameters. Hence, this pipeline involves several different types of choices, evaluated in separate benchmarks.
+
+\begin{table}[H]
+\caption{Parameter values for Random Negative Sampling, Soft Labeling and GBDT\label{tab2}}
+\centering
+\begin{tabularx}{\linewidth}{c>{\centering\arraybackslash}Xc}
+\hline
+\textbf{Parameter}                                                 & \textbf{Values}                                                        & \textbf{Used For}   \\ \hline
+max\_depth                                                         & 4, 5, 6, 7, 8, 9                                                       & GBDT                \\
+min\_data\_in\_leaf                                                & 1, 3, 5, 10, 20, 50                                                    & GBDT                \\
+ntrees                                                             & 4k, 5k, 6k, 7k, 8k, 10k, 12k, 16k, 18k, 22k,\newline 26k, 28k, 30k, 32k & GBDT                \\
+lr                                                                 & 0.1, 0.08, 0.05, 0.03, 0.01, 0.0075, 0.005                             & GBDT                \\
+min\_gain\_to\_split                                               & 0.1, 0.25, 0.5, 1.0, 2.0, 4.0                                           & GBDT                \\
+max\_bin                                                           & 64, 96, 128, 192, 255                                                  & GBDT                \\
+lambda\_l2                                                         & 0.5, 1, 25, 50, 75, 100, 150                                           & GBDT                \\
+gd\_steps                                                          & 1, 2                                                                   & GBDT                \\
+colsample                                                          & 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4,\newline 0.6, 0.8          & GBDT                \\
+subsample                                                          & 0.6, 0.75, 0.9                                                         & GBDT                \\
+\begin{tabular}[c]{@{}c@{}}Random Negatives\\ Min. Perc.\end{tabular} & (10\%, 35\%)                                                           & RNS                 \\
+Random NOT                                                         & (0.1, 0.4)                                                             & Soft Labeling + RNS \\
+Conditional NOT                                                    & (0.1, 0.4)                                                             & Soft Labeling       \\
+Curated NOT                                                        & (0.01, 0.4)                                                            & Soft Labeling       \\
+Derived NOT                                                        & (0.01, 0.4)                                                            & Soft Labeling       \\
+Phylogenetic NOT                                                   & (0.01, 0.4)                                                            & Soft Labeling       \\
+Curated                                                            & (0.8, 0.99)                                                            & Soft Labeling       \\
+Phylogenetic                                                       & (0.8, 0.99)                                                            & Soft Labeling       \\ \hline
+\end{tabularx}
+\noindent{\footnotesize{Lists and ranges of parameter values for GBDT training, random negative sampling and soft labeling. Inclusive ranges (used for random selection of values) are represented as (Min, Max).}}
+\end{table}
+
+These tests used the Py-Boost GBDT algorithm \cite{iosipoi2022sketchboost}, employed by the second-place team in the CAFA5 challenge \cite{friedberg2023cafa} and the second- and third-placed teams in the CAFA6 challenge \cite{cafa6}. This model was chosen because of its ability to handle \textit{NaN} values through a masked BCE loss function \cite{pyboost_tutorial4}. In addition, its fast training and inference times enabled us to optimize for each strategy by testing many different combinations of parameters.
+
+Since the GBDT is less parametric than neural networks, we performed a very simple optimization strategy. The experiments consisted of one or more optimizations, one for every method/model analyzed. Each optimization consisted of $N$ tests, where the only difference was the set of parameters used for training the GBDT and for representing the label types. Each test consisted of using these parameters for training separate classifiers for the selected classes of MF, BP and CC. Training for all three gene ontologies enabled us to see how different parameters affected different classification tasks. Some experiments also included training a fourth classifier for subcellular locations (DeepLoc dataset \cite{odum2024deeploc}).
+
+Lists of possible values were established for each relevant parameter (Table \ref{tab2}). Some parameters had predefined lists as options, while others had ranges. For each list of parameter values, we created a random list of $N$ values (one per test, allowing repetitions) using the \texttt{numpy.random.choice} method. For the parameters with ranges, we used \texttt{random.uniform} to generate values within the specified range, as indicated in the table. Hence, each test had its own list of parameter values, obtained from random independent choices.
+
+\subsubsection{Sampling}
+
+The sampling process started by filtering out GO terms with very few annotations. Only terms with frequency larger than 120 in UniProtKB/Swiss-Prot and with information accretion larger than zero were kept for the analysis. Only proteins assigned to any of these GO terms or to DeepLoc categories were kept for training/validation. From this list of proteins, 35\% were randomly selected to compose the validation set. The percentage is high because the objective here was not to create the most powerful classifier possible, but instead to have a very large validation set that would allow our metrics to yield more statistically reliable estimates.
+
+Unlike DeepLoc, GO contains thousands of terms. Training models on all terms would require very large computational resources, preventing extensive parameter exploration. To mitigate this issue, the previous release of PDDB trained MF prediction models on a set of 24 terms \cite{de2025protein}. In the current analysis, we were able to optimize on 96 terms - 32 from MF, 32 from BP and 32 from CC. This sampling of categories selected a representative set of terms across the GO hierarchy, with varying degrees of frequency and information content. The terms of each ontology (MF, BP, CC) were sorted according to $IA \times Frequency$ in descending order. We selected the first and last terms, as well as 30 terms distributed evenly across the ordered list.
+
+\subsubsection{Empirical Exploration Experiments}
+
+Each experiment (Table \ref{tab:softexplorationexperiments}) focuses on investigating a certain aspect of automated function prediction by attempting different methods and parameters. We started by analyzing the impact of different evidence representations (EXP1), followed by a deeper investigation of soft labeling (EXP2), an analysis of pooling methods (EXP3) and finally we used the best evidence representation and pooling methods to benchmark a wide range of PLMs (EXP4).
+
+\begin{table}[H]
+\caption{Summary of Empirical Experiments.}
+\label{tab:softexplorationexperiments}
+\renewcommand{\tabularxcolumn}[1]{m{#1}}
+\newcolumntype{M}[1]{>{\centering\arraybackslash}m{#1}}
+\begin{adjustwidth}{-\extralength}{0cm}
+\begin{tabularx}{\fulllength}{M{2.6cm} C M{3.3cm} M{2.3cm} M{3.2cm}}
+\toprule
+\bfseries Experiment\par Name & 
+\bfseries Alternative Methods/Models Tested & 
+\bfseries Inherited\par Choices & 
+\bfseries Randomized\par Parameters & 
+\bfseries Number\par of Tests \\ 
+\midrule
+EXP1:\par Evidence Representation Strategies & 
+Classic CWA Labeling, Conditional Negatives, Conditional Negatives + RNS, Soft Labeling and Soft Labeling + RNS & 
+From previous studies:\par Ankh-Base Model and Mean Pooling & 
+GBDT, RNS, and Soft Labels & 
+360:\par 72 per method \\ 
+\addlinespace[0.6em]
+EXP2:\par Exploration of Soft Labeling + RNS & 
+None & 
+From EXP1:\par Evi. Rep. Strategy and GBDT parameters & 
+Soft Labels\par (Permissive) & 
+100:\par 50 fully random,\par 47 with (Neg \textless{} 0.45 and Pos \textgreater{} 0.55),\par 3 with highest performances of EXP1 \\ 
+\addlinespace[0.6em]
+EXP3:\par Pooling Methods & 
+Pooling with L2 Norm, Max, Mean, Softmax or PoolPaRTI. Additional tests with concatenation of Std and Max. & 
+From EXP1:\par Evi. Rep. Strategy and GBDT parameters.\par From EXP2:\par Soft Labels. & 
+None & 
+9:\par one per method \\ 
+\addlinespace[0.6em]
+EXP4:\par Protein Language Models & 
+Protein Language Models:\par Ankh (-Base, -Large, 2-Large, 3-Large), ESM (2-150, 2-650, C-300, C-600), E1 (150, 300, 600) and Amplify (120, 350) & 
+From EXP1:\par Evi. Rep. Strategy.\par From EXP2:\par Soft Labels.\par From EXP3:\par Pooling Methods. & 
+GBDT & 
+832:\par 64 per model \\ 
+\bottomrule
+\end{tabularx}
+\end{adjustwidth}
+\end{table}
+
+\textbf{Experiment 1: Evidence Representation Strategies}
+
+The matrix of multilabel targets (Proteins $\times$ Terms) represents the expected output for the models, guiding all of the learning process. Being such a fundamental choice, it was the first subject of investigation in our study. The representation chosen here would be used in all subsequent benchmarks.
+
+The Classic approach, used in the CAFA evaluation process and in many previous studies, is to consider only the positive annotations, assigning a value of 1.0 to these. All other items in the matrix are treated as implicitly false, assigned the value 0.0. Another strategy present in the literature is the Conditional Negatives approach, which is composed of the positive annotations (1.0), the Conditional Negative annotations (0.0) and the \textit{NaN}s, representing the unknown information.
+
+The next strategy is an attempt to create an evidence-based representation by assigning soft labels - values in $(0, 1)$ - to the non-experimental evidence groups, while keeping the experimental annotations as 1 (Experimental) and 0 (Experimental NOT). This involved trying many different combinations of weights, which was modeled by including additional random parameter choices for this benchmark (Table \ref{tab2}).
+
+Lastly, we also tested RNS, which required defining a minimum percentage of the targets matrix to be filled with negatives (also listed in Table \ref{tab2}). This strategy was paired with the latter two strategies, resulting in two more alternatives: Conditional Negatives + RNS and Soft Labeling + RNS. When paired with Soft Labeling, it also required a soft label value for the random negatives.
+
+Features were generated using the Ankh-base model \cite{elnaggar2023ankh}, because of its combination of moderate size (0.7B parameters and embedding width of 768 values) with high performance \cite{heinzinger2024bilingual,de2025protein}, and mean pooling. All five evidence representation strategies were tested on the same list of 72 distinct parameter configurations, resulting in 360 tests.
+
+\textbf{Experiment 2: Exploration of Soft Labeling + RNS}
+
+The variation in Soft Labeling performance in Experiment 1 depended on both the GBDT parameters and the soft label parameters. The ranges of these soft labels also followed some assumptions: values close to 1.0 for positive labels and low values of up to 0.4 for negative labels (with an elevated minimum of 0.1 for virtual negatives). In this second experiment, we explored the consequences of using the top-performing GBDT configurations from Experiment 1 and varying the soft label parameters. We also allowed for more extreme and random values. 47 sets consisted of values between 0.01 and 0.45 for negative labels, while positive labels had values between 0.55 and 0.99. We also included three sets of soft labels from Experiment 1 - the ones with best overall performance for MF, BP and CC. The other half was fully random, consisting of random values between 0.0 and 1.0 for all types of labels. In total, 100 soft label sets were tested, which allowed us to explore what patterns, if any, result in elevated performance.
+
+Since each soft label set was evaluated across MF, BP, and CC (300 tests in total) and the range of achievable scores varies by ontology, the Overall Score of each test was min-max normalized within its respective ontology (0\% to 100\%) to allow cross-ontology comparisons. Using these scores, we measured the monotonic association between soft label configurations and classification performance via Spearman rank correlations, computed both across all pooled tests (using normalized scores) and individually per ontology (using raw scores). In addition to the individual soft label values, this correlation analysis included engineered continuous features representing group-level margins and central tendencies between positive, virtual negative, and explicit negative labels. All correlation $p$-values were adjusted for multiple testing using the Benjamini-Hochberg (BH) procedure.
+
+Guided by the score distributions and the most strongly correlated features, we designed a set of binary (true/false) features capturing atomic ordering and separation rules between soft labels and label groups. To identify combinations of these atomic rules associated with ``Elite'' performance (normalized Overall Score $\geq$ 90\%), we applied the Apriori association rule mining algorithm (\texttt{mlxtend}; minimum support 0.07, minimum confidence 0.74, maximum of four rules per combination). Enrichment for Elite configurations was evaluated across all atomic and mined composite rules using a one-sided Fisher's exact test, with $p$-values jointly adjusted via the BH procedure. All statistical analyses were performed in Python using the \texttt{scipy} library \cite{gommers2024scipy}.
+
+\textbf{Experiment 3: Pooling Methods}
+
+As noted by Tartici et al. \cite{poolparti2025}, pooling methods that are heavily parameterized or that require additional inputs (such as auxiliary models) may fail to adapt across different tasks and model architectures. In our selection of pooling methods for testing and comparison, we favored methods without the need for additional trainable parameters or auxiliary models. We implemented and evaluated five pooling strategies: Mean, Maximum ("max"), L2 normalized ("norm"), Softmax and PoolPaRTI ("parti"). These were based on the implementations included in the FastPLMs project \cite{FastPLMs}. We also calculated the standard deviation along the sequence length dimension. This, along with the max embedding, was concatenated to other embeddings (mean, softmax, parti and norm) to help capture the variance of the feature signals. This resulted in 9 different pooling strategies to evaluate.
+
+Embeddings for pooling were also from the Ankh-base model. As in Experiment 2, the GBDT test models were trained using the parameters from the best-performing configurations of Experiment 1. The soft label configurations used were the ones with best overall performance for MF, BP and CC in Experiment 2. In addition to the three gene ontologies, test models were also created for predicting DeepLoc categories.
+
+\textbf{Experiment 4: Protein Language Models}
+
+The final benchmark in our analysis was evaluating a wide range of PLMs. Models were selected based on open availability on the Hugging Face platform \cite{wolf2020transformers} and having a maximum of 2 billion parameters. The resulting list included variants of four PLM families: ESM (versions 2 and C), Ankh (versions 1 to 3), E1 and Amplify \cite{lin2023evolutionary,elnaggar2023ankh,fournier2024protein,alsamkary2025ankh3,jain2025e1,candido2026language}. A total of 13 models, with embedding widths ranging from 120 to 1,536 values, were evaluated.
+
+They were evaluated on their ability to predict DeepLoc, MF, CC and BP terms, using the top-performing evidence representation and pooling strategies. These models have very different sizes and embedding widths, which required another round of optimizations. We generated a new set of 64 GBDT parameter combinations (Table \ref{tab2}), which were tested using each PLM as input.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Results}
+
+Before the evaluations of different strategies, methods and models started, a data lake was generated with embeddings of all UniProtKB/Swiss-Prot proteins (as of April 26, 2026), totaling 574,627 sequences, using 13 different PLMs. GO annotations from UniProtKB-GOA were also downloaded and then grouped according to evidence types. These datasets were made available as a collection on the Hugging Face platform (\url{https://huggingface.co/collections/pitagoras-alves/protein-dimension-db-release-2}). This platform allows the datasets to be consulted in complex queries, using subsets of sequences, specific pooling methods or GO evidence types. As a result, researchers with interest in specific information do not need to download the entire data lake or even an entire dataset, saving computational resources and time. Since the entire data lake occupies 137 GB, this is a crucial feature.
+
+Compared with the previous release of PDDB, the largest improvement is in the variety of PLM families. In addition, while the previous release only included mean pooling, the current release includes several high-performance pooling strategies. The GO annotation datasets have also been upgraded, which now provide separate columns for different evidence types. We also included the previously unused ``Derived NOT'' annotations from Warwick and Dessimoz \cite{warwick2020benchmarking}, as well as negative evidence annotations from UniProtKB-GOA. Despite not being used in the current study, the computational and electronic evidence types were kept in the dataset, so that other researchers can use them in their own studies.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=11cm]{figs/evidence_mosaic_small.png}
+\caption{Mosaic map showing the proportions of different evidence types across the three gene ontologies. Blue corresponds to positive evidence, while red represents negative evidence (``NOT''s in UniProtKB-GOA database entries and the Warwick and Dessimoz study). \label{fig1}}
+\end{figure}
+
+Certain types of evidence vastly dominate the current set of GO annotations (Figure \ref{fig1}). Most of the annotations (74.9\%) are based solely on automated electronic methods (IEA) or on computational analysis. Experimental, phylogenetic and curated annotations constituted only 11.6\%, 10\% and 1.4\% of the annotations, respectively. Across all evidence types, only 2.9\% of the GO annotations were negative statements, a very small fraction. The majority of these negative annotations (59.6\%) were not obtained via UniProtKB-GOA, but by parsing the database of derived annotations from Warwick and Dessimoz \cite{warwick2020benchmarking}.
+
+The protein sampling resulted in a set of 113,985 sequences, with 74,091 used for training and 39,894 for validation. The full list of classification targets used for the different ontologies and the train/validation split are available in Appendix A. These samples and categories were first used to investigate the effects of evidence representation strategies on AFP performance.
+
+\subsection{Modeling the Landscape of Unknown Functions and Different Evidence Types Provides Large Improvements to Function Prediction}
+
+Experiment 1 was conducted as an empirical exploration of the different methods, using a variety of different parameter combinations. The exploration of parameter combinations yielded relevant gains in the first 40 sets of parameters, after which the gains diminished (Appendix B). Because of the diminishing returns, the experiment was stopped after only 72 tests.
+
+The strategies were evaluated both on the CWA and OWA Scores (Section 2.3), as proposed in our methods section. To make clearer which strategies can achieve high performance, we compiled the top 5\% of models for each ontology (by each criterion) and counted the frequencies of strategies in these lists (Table \ref{tab:evi_rep_mode}). This percentile was chosen because it presented little variation in overall performance (between 0.7\% and 3.3\%) and was still heterogeneous enough to include different strategies.
+
+% Please add the following required packages to your document preamble:
+% \usepackage{multirow}
+\begin{table}[H]
+\caption{Evidence Representation Strategies Most Frequent in the Set of $P_{95}$ Models, by Task and Evaluation Criteria\label{tab:evi_rep_mode}}
+\centering
+\begin{adjustwidth}{-\extralength}{0cm}
+\begin{tabularx}{\fulllength}{CCCCC}
+\toprule
+\textbf{Task}       & \textbf{Criterion} & \textbf{Mode}      & \textbf{2nd Most Freq.}                                                      & \textbf{Range of Values in $P_{95}$} \\
+\midrule
+\multirow{3}{*}{MF} & Overall Score     & Soft + RNS (78\%)  & Soft (22\%)                                                                & 72.32\% - 75.29\%                     \\
+                    & OWA Score         & Soft (78\%)        & Soft + RNS (22\%)                                                            & 86.16\% - 87.91\%                     \\
+                    & CWA Score         & Classic (56\%)     & \begin{tabular}[c]{@{}c@{}}Conditional Negatives\\ + RNS (42\%)\end{tabular} & 63.29\% - 64.03\%                     \\ \hline
+\multirow{3}{*}{BP} & Overall Score     & Soft + RNS (100\%) & None                                                                             & 67.83\% - 70.04\%                     \\
+                    & OWA Score         & Soft (50\%)        & Soft + RNS (50\%)                                                            & 87.0\% - 90.33\%                      \\
+                    & CWA Score         & Classic (72\%)     & \begin{tabular}[c]{@{}c@{}}Conditional Negatives\\ + RNS (14\%)\end{tabular} & 50.8\% - 51.66\%                      \\ \hline
+\multirow{3}{*}{CC} & Overall Score     & Soft (60\%)        & Soft + RNS (40\%)                                                          & 67.38\% - 69.47\%                     \\
+                    & OWA Score         & Soft (63\%)        & Soft + RNS (37\%)                                                            & 82.34\% - 85.66\%                     \\
+                    & CWA Score         & Classic (97\%)     & Soft + RNS (3\%)                                                             & 53.95\% - 55.43\%                     \\
+\bottomrule
+\end{tabularx}
+\end{adjustwidth}
+\noindent{\footnotesize{Since different strategies reached similar levels of classification performance, we examined the composition of the top 5\% of the models (at or above the $P_{95}$ threshold) to understand which strategies more commonly lead to higher performance. The three evaluation criteria were applied to the three ontologies, leading to 9 sets. Most of them were dominated by just one or two strategies.}}
+\end{table}
+
+The Classic approach resulted in noticeably larger CWA scores for BP and CC, when compared with other strategies (Figure \ref{fig2}.E and \ref{fig2}.F). For MF (Figure \ref{fig2}.D), its best CWA scores were close to the ones obtained by the Conditional Negatives + RNS strategy. But even in this case, the Classic approach was slightly more frequent in the top 5\% of models (Table \ref{tab:evi_rep_mode}). This is expected, since the CWA evaluation is precisely what the Classic approach was designed to optimize. The scenario is more complex when we consider the OWA scores. These metrics do not treat all unknown functions as 0. they focus on the cases where there are explicit annotations available - either positive or negative. In this more evidence-centric evaluation, the Classic strategy has the lowest scores (Figure \ref{fig2}.D to \ref{fig2}.F), which made it not appear in any of the Overall or OWA top 5\% lists (Table \ref{tab:evi_rep_mode}).
+
+In the open world framework, the Conditional Negatives approach resulted in substantial gains, but with notable losses on the closed world metrics. This advantage came mostly from CWA MCC (Figure \ref{fig2}.A), where it surpassed the Classic approach. When combined with RNS, which added more negatives to the training labels, the Conditional Negatives models presented higher Fmax scores, which closed most of the gap with the Classic models (Figure \ref{fig2}.C). This was enough to make Conditional Negatives + RNS achieve the same CWA performance as the Classic strategy in the MF ontology (Figure \ref{fig2}.D).
+
+The results for Soft Labeling are similar to Conditional Negatives, but with a much larger advantage on the open world metrics. It also received a gain in CWA performance when combined with RNS. In its best-performing MF, BP and CC models, the ratio of training negatives targeted by RNS was set to 10\%, 19\% and 28\%, respectively. When we consider the OWA metrics, either alone or averaged with the CWA metrics, the Soft Labeling strategies (with or without RNS) are the only ones present in the top 5\% of models (Table \ref{tab:evi_rep_mode}).
+
+\begin{figure}[H]
+%\isPreprints{}{% This command is only used for ``preprints''.
+\begin{adjustwidth}{-\extralength}{0cm}
+\centering
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\includegraphics[width=18cm]{figs/evi_rep_quality_small.png}
+%\isPreprints{}{% This command is only used for ``preprints''.
+\end{adjustwidth}
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\caption{Performance of the evidence representation strategies. Shapes represent different ontologies and colors represent different strategies. Each of the three metrics (MCC, AUPRC and Fmax) has a CWA and an OWA variant, which are represented on the vertical and horizontal axes, respectively. The plots in the second row represent the differences in performance between GO sub-ontologies. Dashed lines denote the start of the $P_{95}$ threshold. Full results are available in Appendix C. \textbf{A:} CWA MCC and OWA MCC. \textbf{B:} CWA AUPRC and OWA AUPRC. \textbf{C:} CWA Fmax and OWA Fmax. \textbf{D:} Overall CWA and OWA scores for MF models. \textbf{E:} Overall CWA and OWA scores for BP models. \textbf{F:} Overall CWA and OWA scores for CC models.\label{fig2}}
+\end{figure}
+
+From the 72 combinations of soft labeling values tried, it was not clear if this higher performance resulted simply from having different values for different evidence types, or also from having relative weights that followed certain patterns. This motivated an additional experiment, focusing on what patterns in soft label values lead to better model performance.
+
+\subsection{Soft Labeling Schemes with a Clear Polarity Split Between Positive/Negative Annotations and Distinct Values for Virtual Negatives Result in Higher Performance}
+
+\begin{figure}[H]
+%\isPreprints{}{% This command is only used for ``preprints''.
+\begin{adjustwidth}{-\extralength}{0cm}
+\centering
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\includegraphics[width=16.3cm]{figs/soft_optimization_relationships_small.png}
+%\isPreprints{}{% This command is only used for ``preprints''.
+\end{adjustwidth}
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\caption{\label{figsoftlabels} Exploration of the effects of different soft labeling schemes on AFP tasks. \textbf{A:} Every soft label tested is a circle, with values shown on the horizontal axis. Different colors indicate different evidence types. The results for the different ontologies (MF, BP, CC) are in this same plot, but with Min-Max scaling applied to the Overall Score; \textbf{B:} The soft labeling schemes with the highest performance on the three ontologies; \textbf{C:} Evidence types and margins between them most correlated with AFP performance. Each feature has 3 bars, one per ontology. Benjamini-Hochberg adjusted $p$-values are also displayed; \textbf{D:} Lesser/Greater/Equal relationships between soft label values with the largest statistical significance (Normalized P-Value). Blue boxplots display Overall Score when the rule is true, orange represents when it is not. At the bottom, patterns found using the Apriori algorithm.}
+\end{figure}
+
+When we look at the distribution of all 300 tests (100 soft label configurations evaluated across MF, BP, and CC) in Figure \ref{figsoftlabels}.A, it becomes clear that the choice of soft label values has a strong impact on classification performance. In the lower portion of the plot (normalized scores below 40\%), the different evidence types are heavily mixed across the entire 0.0 to 1.0 interval. As performance increases, a clear boundary emerges around the 0.5 midpoint, separating negative labels on the left from positive labels on the right. In the ``Elite'' tier (43 tests with normalized Overall Score $\geq$ 90\%), this separation becomes almost complete: positive annotations remain above 0.5, with PHY+ concentrated closer to 1.0, while negative annotations stay below 0.5. However, simply keeping negatives below 0.5 and positives above 0.5 is not enough to guarantee high performance, as many configurations following this split still span a wide range of intermediate scores (roughly between 40\% and 90\%). This suggests that high performance relies on other patterns too. For example, within the negative side of this top-performing region, an internal grouping becomes visible, with evidence-based negatives (especially DE- and PHY-) clustered closer to 0.0 and virtual negatives (RF- and CD-) shifted toward higher intermediate values.
+
+The analysis of correlation between soft label values and classification performance (Figure \ref{figsoftlabels}.C) indicates that the most important characteristics of a good configuration are: 1) low values for evidence-based negative annotations (especially the Derived Nots); 2) a large margin between virtual negatives (conditional or randomly sampled) and the positive annotations; 3) high values for phylogenetic and curated positive annotations; 4) a margin between evidence-based and virtual negative annotations. Having PHY+ and DE- as the most relevant labels is not a surprise, since they are the most frequent non-experimental evidence types for positive and negative annotations used in training (Figure \ref{fig1}), respectively.
+
+When we look at the values of the Conditional Negative label, despite the low correlation between its values and the AFP performance, we see that CD-'s relative value (compared with other soft labels) is very significant (Figure \ref{figsoftlabels}.D). Several patterns show how important it is for CD- to be higher than other negative evidence types individually (A, D, H) or together with the Random Negatives (G, B). Another significant characteristic in this relative analysis is the split between negative and positive annotations (C, F), which is the most easily recognizable pattern in Figure \ref{figsoftlabels}.A, where the ``Elite'' tier tends to have purple/blue circles on the right side and other colors on the left.
+
+When these atomic rules are combined through the Apriori algorithm, four minimal composite rules (R1 to R4, bottom of Figure \ref{figsoftlabels}.D) emerge, all showing strong statistical significance ($p$ between $1.5 \times 10^{-30}$ and $4.5 \times 10^{-15}$) and much higher, more consistent scores across all three ontologies. Taken together, these rules can be summarized by the general ordering: Experimental- (0.0) $<$ Real- $<$ RF- $<$ CD- $<$ 0.5 $<$ Pos $<$ Experimental+ (1.0). This scheme demonstrates the advantage of combining different evidence types along an ordered gradient of confidence, rather than treating them as equally valid or using soft label values without a clear semantic meaning.
+
+\subsection{PoolPaRTI and Composite Poolings Outperform Classical Functions}
+
+\begin{table}[H]
+\caption{Comparison of different pooling methods on DeepLoc and GO targets\label{tab:pooling}}
+%\isPreprints{\centering}{% This command is only used for ``preprints''.
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+%\isPreprints{\begin{tabularx}{\textwidth}{CCCC}}{% This command is only used for ``preprints''.
+\begin{tabularx}{\textwidth}{lllll}
+\toprule
+\textbf{Pooling Method}  & \textbf{DeepLoc}    & \textbf{MF}         & \textbf{CC}         & \textbf{BP}         \\
+\midrule
+Parti                    & 61.3\% (+0.02)      & 65.5\% (+0.8)       & 55.8\% (+0.7)       & 64.4\% (+1.7)       \\
+Parti + Std + Max            & 62.9\% (+1.7)       & 65.8\% (+1.0)       & 54.9\% (-0.2)       & 63.2\% (+0.5)       \\
+Softmax + Std + Max          & 62.7\% (+1.5)       & 65.8\% (+1.1)       & 54.6\% (-0.5)       & 62.2\% (-0.5)       \\
+Mean + Std + Max             & 62.8\% (+1.5)       & 65.3\% (+0.6)       & 54.8\% (-0.2)       & 61.9\% (-0.8)       \\
+Softmax                  & 61.1\% (-0.1)       & 64.9\% (+0.2)       & 55.2\% (+0.2)       & 62.9\% (+0.2)       \\
+\textit{Mean (Baseline)} & \textit{61.3\% (-)} & \textit{64.7\% (-)} & \textit{55.1\% (-)} & \textit{62.7\% (-)} \\
+Norm + Std + Max             & 58.4\% (-2.9)       & 62.7\% (-2.0)       & 53.3\% (-1.7)       & 58.7\% (-4.0)       \\
+Max                      & 56.6\% (-4.6)       & 62.9\% (-1.8)       & 53.3\% (-1.7)       & 59.8\% (-2.9)       \\
+Norm                     & 52.8\% (-8.4)       & 57.1\% (-7.6)       & 47.5\% (-7.6)       & 58.2\% (-4.5)       \\
+\bottomrule
+\end{tabularx}
+\noindent{\footnotesize{Values are the Overall Scores of each task. The values in parentheses indicate the difference relative to Mean Pooling (in percentage points). Mean Pooling is used as the baseline because of its widespread use in AFP projects.}}
+
+
+\end{table}
+
+Our evaluation of pooling methods directly challenges the widespread, uncritical adoption of Mean Pooling in AFP projects (Table \ref{tab:pooling}). We identified large decreases in prediction performance when using L2 Normalization and Max pooling. Softmax pooling, one of the most common alternatives, was only 0.2\% above the baseline on the GO tasks and -0.1\% on DeepLoc. However, other strategies resulted in higher gains.
+
+Combining either Mean, Softmax or PoolPaRTI with a concatenation of standard deviation and maximum embeddings increased performance, depending on the task. This concatenation method provided a more complete description of the distribution of residue values, capturing both the central tendency (Mean), the variability (standard deviation), and the most extreme values (Max). This extra information was particularly effective in increasing DeepLoc and MF prediction performance. In contrast, the usage of Std and Max poolings had little effect on the BP and CC performances. For BP and CC, PoolPaRTI (without additional concatenated features) showed itself to be a more robust method. 
+
+These findings strongly suggest that preserving the variance (Std) and extreme activation signals (Max) or creating smartly weighted poolings (PoolPaRTI) can provide better representations of residue-level protein features. In the published versions of the embedding datasets, because of storage limitations and computational costs, we only included four pre-computed poolings: Mean, PoolPaRTI, Std, and Max. These were kept as distinct columns, so that downstream users could combine them in the desired way, such as Mean, PoolPaRTI, (Mean + Std + Max) or (PoolPaRTI + Std + Max).
+
+\subsection{Larger Language Models Do Not Always Win: In Several PLM Families, Smaller Variants Matched or Outperformed Larger Ones}
+
+\begin{figure}[H]
+%\isPreprints{}{% This command is only used for ``preprints''.
+\begin{adjustwidth}{-\extralength}{0cm}
+\centering
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\includegraphics[width=18.1cm]{figs/plm_benchmarking_panel_light.png}
+%\isPreprints{}{% This command is only used for ``preprints''.
+\end{adjustwidth}
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\caption{Benchmarking of AFP tasks using different PLMs. \textbf{A:} Timeline of the progress of GBDT model performance across the 64 attempted parameter configurations. The line goes up when a parameter configuration results in an improvement over the previous best performance and stays horizontal when the new attempts do not result in improvement; \textbf{B:} An Efficiency Frontier plot. It shows the trade-off between the computational cost (Number of parameters) and the overall performance. This overall score is the average of the scores on the four tasks (DeepLoc, MF, CC, and BP), displayed on the vertical axis; \textbf{C:} The heatmap shows the performances of each model on each specific task. The ``Embedding Width'' and ``Million Parameters'' columns showcase the scale of such models. Each column of the heatmap is on its own color scale. Indigo indicates ``worse'' values and yellow indicates ``better'' values. Since larger embedding widths and parameter counts require more memory and computational time, more compact models are shown in bright orange and larger ones in purple.\label{fig3}}
+\end{figure}
+
+Similarly to what happened with the Evidence Representation experiment, the optimization of GBDT parameters converged very fast (Figure \ref{fig3}.A), with very few modifications in the ranking after 40 steps. The models were more successful at predicting molecular functions and the most difficult task was biological process prediction (Figure \ref{fig3}.C). In our selection of PLMs under 2 billion parameters, the Ankh family presented the highest performance on all prediction tasks, with Ankh-2 Large showing the best performance overall (Figure \ref{fig3}.B). When it comes to the smallest PLMs, ESM2 150 showed the highest performance.
+
+In some families, such as E1 and ESMC, the larger variants performed the same or a little worse than the 300 million parameter variants. Newer versions of the same family did not always result in improvements. The ESM2 models had a slightly better performance than the ESMC models. In the Ankh family, the Ankh-2 Large model performed better than the Ankh Large model, but the Ankh3 Large model performed worse than all other models in the family.
+
+Notably, the difference in overall performance between the ESM2 model of 149 million parameters and the Ankh-2 Large model of 1150 million parameters was just 4\% in the overall score. This difference has a lot of variation between tasks. For predicting DeepLoc, the difference between them was just 2\% and the Ankh Base model of just 737 million parameters had the same performance as Ankh Large 2. The analysis definitely shows a tendency for larger models to perform better, but there are exceptions to this trend and the difference in overall performance can be very small.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Discussion}
+
+The usage of Transformer-based language models in projects raises two main questions: which model to use and, since the output length increases with the number of tokens, how to pool fixed-length embeddings. In Automated Function Prediction, these input choices are paired with an equally important third question: how to represent incomplete and heterogeneous functional evidence in the target labels.
+
+% [HEADING PROPOSAL 1 - Place \subsection here]
+% --- Option A: If splitting Discussion into 3 subsections (PLMs / Pooling / Evidence & Soft Labeling) ---
+% %\subsection{Scaling Limits, Overfitting, and the Case for Compact Protein Language Models}
+% %\subsection{Beyond Parameter Count: Saturation, Curation, and Compactness in PLMs}
+% %\subsection{Why Bigger Is Not Always Better: Overfitting and Efficiency in Protein Encoders}
+% %\subsection{Diminishing Returns of Scale and the Advantage of Compact Embeddings}
+% --- Option B: If splitting Discussion into 2 subsections (PLMs + Pooling together / Evidence & Soft Labeling) ---
+% %\subsection{Sequence Encoding Trade-Offs: Model Scale, Compactness, and Pooling}
+% %\subsection{Designing the Input Space: PLM Scaling Limits and Residue Aggregation}
+\subsection{Rethinking Input Representations: Compact PLMs and Informative Pooling}
+
+The results of comparing the performance of larger PLMs with smaller PLMs were very counter-intuitive at first glance. One would expect that larger models with more parameters would always perform better, with significant differences. However, the larger models did not always perform better than the smaller models. In some cases, the larger models performed worse than the smaller models. Fournier et al. \cite{fournier2024protein} (authors of the Amplify family of models) explored this question and they found that larger models tend to memorize the training data (overfitting effect) and lose the ability to generalize to new data. Their results suggest that PLMs have a tendency to saturate at masked language modeling when reaching around 350 million parameters. In Figure \ref{fig3}.B, this could describe what happens to Amplify, E1 and ESMC models. A notable exception is the Ankh family, where Ankh Large and Ankh-2 Large have higher performance than the smaller Ankh Base model, making it a good example of how to increase model size while avoiding the overfitting effect.
+
+But we also have the case of Ankh-3 Large that showed worse results than smaller models on DeepLoc, MF and BP. Along with the results of ESMC (which succeeded ESM2), it is also clear that sometimes the new generation of models can be worse than the previous one on certain tasks. Instead of blindly increasing scale and costs, the quality of PLMs could instead be increased with better curation of training data and with improvements in overfitting prevention methods \cite{fournier2024protein}.
+
+This effect may have been amplified in our experiments because of the classification algorithm used. Instead of training a classification head on top of the PLMs, we used a Gradient Boosting Decision Tree (GBDT) algorithm to create robust classifiers optimized for each different model, with more capacity than a single classification head to capture complex relationships between features. Smaller models also tend to have another advantage: since their embeddings are shorter, they create more compact representations, which can help downstream tasks. In addition, these compact representations reduce the memory and computational cost of any task using these embeddings. The Ankh-2 Large model, for example, has 1536 values in its embedding. The Ankh Base model has only 768 values, requiring half the memory, while providing almost the same performance in function prediction (Figure \ref{fig3}.C).
+
+% [HEADING PROPOSAL 2 (Optional - use if choosing a 3-subsection layout; skip if grouping PLMs + Pooling together)]
+% %\subsection{Beyond Mean Pooling: Capturing Residue Distribution and Attention Signals}
+% %\subsection{Pooling Trade-Offs: Performance Gains Versus Inference Overhead}
+% %\subsection{Aggregating Residue Signals: Performance Gains and Practical Costs of Advanced Pooling}
+% %\subsection{Rethinking Sequence Aggregation Under Real-World Compute Constraints}
+
+When experimenting with different pooling methods for the Ankh Base model, we found two main ways to increase performance beyond just averaging. The first one was to concatenate other features representing the variability and extreme values in the embeddings. The second one was to employ a pooling method designed with PLMs in mind, PoolPaRTI. The gains are relevant, but not groundbreaking - at around 0.7\% to 1.7\% depending on the task. These methods also come with additional computational costs. Concatenating the standard deviation and maximum features triples the size of the feature vector. PoolPaRTI needs access to attention weights, which are not always easily accessible depending on the framework being used. In our implementation we were only able to access these weights for all models by dropping flash-attention inference \cite{dao2022flashattention} and using classical ``eager'' inference, which requires more memory and has lower throughput. So, when resources are very limited, mean and softmax pooling remain solid choices.
+
+% [HEADING PROPOSAL 3 - Place \subsection here (works seamlessly with the transition in the next sentence!)]
+% %\subsection{Beyond the Closed World Assumption: Confidence Gradients and Soft Labeling}
+% %\subsection{The Other Half of the Pipeline: Modeling Functional Evidence Under an Open World}
+% %\subsection{From Binary Assumptions to Confidence Gradients in Functional Evidence}
+\subsection{Bridging Closed World and Open World Function Prediction Through Soft Labeling}
+% %\subsection{Modeling Unknowns and Evidence Reliability with Soft Labels}
+
+PLM and pooling choices define the input data that is fed to the classification models. Our explorations in experiments 1 and 2 showed that smartly defining the other half, the representation of the output labels (evidence representation strategies), is also very important to AFP. The current standard framework for AFP evaluation revolves around closed-world assumptions. In these evaluations, unlabeled = negative evidence and actual negative evidence is ignored. This leads to a scenario where models are trained on very unbalanced datasets and are rewarded for making very conservative predictions (mostly assigning ``negative'' to everything). In the CWA metrics, the Classic evidence representation showed itself superior to the other approaches (especially for BP and CC). This is the expected behavior, given that the training labels perfectly match the assumptions of the evaluation.
+
+With the Conditional Negatives strategy, which instead of considering all unlabeled Protein-Function pairs as negative makes only the ``boundary'' of known functions into virtual negatives, we saw that it is possible to improve on the OWA metrics, but with some losses in the CWA metrics. This was partly fixed by randomly sampling more negatives - which worked well for MF, but did not make much difference for CC (Figure \ref{fig2}.D, \ref{fig2}.E and \ref{fig2}.F).
+
+With our proposal of the Soft Labeling strategy, we have shown that not only is it possible to create OWA-oriented models, but that these models can be better, because they reach nearly the same level of quality as classic models on CWA metrics and vastly surpass them on OWA evaluation metrics. This strategy is a way to train models that combine rule-based creation of balanced virtual negative statements (Conditional Negatives and RNS) with a semantically meaningful representation of different evidence types. 
+% - REVIEWER POINT: Saying Soft Labeling reaches "almost the same level of quality as classic models on CWA metrics" slightly clashes with Section 3.1 / Table \ref{tab:evi_rep_mode}, where Classic dominated the top 5% CWA lists (especially in BP and CC). Qualifying this slightly (e.g., "nearly the same" or "competitive CWA performance") prevents reviewers from calling it an overstatement.
+
+But this strategy depends on well-defined soft labels. Experiment 2 has shown that entirely random soft label values result in very poor models (Figure \ref{figsoftlabels}.A). Good labelings follow certain patterns, such as higher values for positive evidence, lower values for negative evidence, and margins between virtual negative statements and other evidence types. In the soft labeling schemes observed here, closeness to 0 indicates greater certainty of negative evidence, closeness to 1 indicates greater certainty of positive evidence, and values near 0.5 reflect greater uncertainty. We believe this is directly related to how Binary Cross Entropy operates on probabilities in $[0, 1]$: BCE is minimized when the predicted probability matches the target, so values near 0.5 balance positive and negative penalties toward a neutral decision boundary (logit 0), whereas values closer to 0 or 1 drive stronger class confidence. If another loss function were used, such as Mean Squared Error on signed targets, optimal labelings would likely involve centering soft labels around 0, with more extreme negative or positive values indicating greater certainty.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Conclusions}
+
+We looked at how three choices affect Automated Function Prediction: how functional evidence is represented, how token embeddings are pooled, and which protein language model is used. The tests covered the three GO ontologies and subcellular localization. Alongside the experiments, we released Release 2 of the Protein Dimension DB, which has fixed-length embeddings of all 574,627 UniProtKB/Swiss-Prot proteins from 13 open-weight PLMs, together with GO annotations grouped by evidence type. This means that others can reproduce and build on this work, but this dataset was also made available to power the training of new and better AFP tools.
+
+Three things stand out for anyone building an AFP pipeline. The first is that leaving the Closed World Assumption behind is possible, and it pays off. Soft labeling combined with conditional and randomly sampled virtual negatives performed about the same as classic CWA training on closed-world metrics, and did much better on Open World metrics. But this only worked when the soft labels kept a coherent confidence gradient across positive, negative and virtual negative annotations. Arbitrary weights did not give the same result. The second is that the pooling method changes the results. Mean pooling is still a reasonable fallback when computing resources are tight, but PoolPaRTI and the concatenations that add standard deviation and maximum values captured more of the residue-level signal, with the best choice depending on the ontology. The third is that bigger PLMs are not automatically better. Among the models under two billion parameters that we tested, several of the smaller ones came close to the best overall performance while using less memory and producing smaller embeddings.
+
+In short, better protein annotation depends as much on how we model the biological evidence as on how good the language model is.
+
+These conclusions come with clear boundaries. The soft label values were picked empirically, for this dataset and this learning setup, so they should not be read as universal or as calibrated measures of how reliable each evidence type is. The lack of explicit negative annotations also continues to limit OWA evaluation. And because we trained over a thousand models to test so many configurations, the benchmarks used only a representative sample of 96 GO terms, plus the DeepLoc categories.
+% [REVIEW]
+% - REVIEWER POINT (Limitations): AFP reviewers almost always question random train/validation splits due to sequence-similarity (homology) leakage versus CAFA's temporal split. Briefly noting here that proteins were split randomly (while holding the split identical across all compared methods) will preempt a very common peer-review critique. -> Talvez seja bom colocar esse ponto nas limitações
+
+Next steps would be to apply OWA-oriented soft labeling to the whole Gene Ontology hierarchy, to test it with other loss functions and with classifiers other than gradient boosting trees, and to improve training data curation so that models generalize better for poorly characterized protein families. This would show how general these approaches really are, and would help make AFP benchmarks more faithful to the underlying biological evidence. We also hope the AFP community starts treating negative evidence, evidence representation and pooling as important modeling decisions, which have a tremendous impact on model performance.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\vspace{6pt} 
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%\authorcontributions{For research articles with several authors, a short paragraph specifying their individual contributions must be provided. The following statements should be used ``Conceptualization, X.X. and Y.Y.; methodology, X.X.; software, X.X.; validation, X.X., Y.Y. and Z.Z.; formal analysis, X.X.; investigation, X.X.; resources, X.X.; data curation, X.X.; writing---original draft preparation, X.X.; writing---review and editing, X.X.; visualization, X.X.; supervision, X.X.; project administration, X.X.; funding acquisition, Y.Y. All authors have read and agreed to the published version of the manuscript.'', please turn to the  \href{http://img.mdpi.org/data/contributor-role-instruction.pdf}{CRediT taxonomy} for the term explanation. Authorship must be limited to those who have contributed substantially to the work~reported.}
+
+\authorcontributions{
+\begin{itemize}
+    \item Pitágoras de Azevedo Alves Sobrinho: Conceptualization, methodology, software, validation, formal analysis, investigation, data curation, writing---original draft preparation, writing---review and editing, visualization;
+    \item Tetsu Sakamoto: Conceptualization, methodology, resources, writing---review and editing;
+    \item Wilfredo Figuerola Blanco: Conceptualization, methodology, resources, writing---review and editing, supervision;
+\end{itemize}
+All authors have read and agreed to the published version of the manuscript.
+}
+
+\funding{This research received no external funding.}
+
+\dataavailability{The input datasets used in this study are publicly available in the Protein Dimension DB 2 collection at HuggingFace: \url{https://huggingface.co/collections/pitagoras-alves/protein-dimension-db-release-2}. The code used to generate the datasets can be found at \url{https://github.com/pentalpha/protein\_dimension\_db/tree/release\_2}. The benchmarking and analysis code can be found at \url{https://github.com/pentalpha/plm\_benchmarking}. Tables with full results can be found in the Appendix sections.}
+
+\acknowledgments{We thank the High-Performance Computing Center (NPAD) at UFRN for providing computational resources. The authors also acknowledge the use of Google Gemini 4 models for assistance in formatting and styling the illustrations (Figures 1 to 4), as well as the Gemini Notebooks feature for organizing and consulting reference articles. These tools were used strictly for visualization support and literature retrieval; all analyses, interpretations, and manuscript writing were performed solely by the authors.}
+
+\conflictsofinterest{The authors declare no conflicts of interest.} 
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% Optional
+
+%% Only for journal Encyclopedia
+%\entrylink{The Link to this entry published on the encyclopedia platform.}
+
+\abbreviations{Abbreviations}{%
+The following abbreviations are used in this manuscript:\\
+
+\noindent 
+\begin{tabular}{@{}ll}
+AFP & Automated Function Prediction\\
+AUPRC & Area Under the Precision-Recall Curve\\
+BCE & Binary Cross Entropy\\
+BP & Biological Process\\
+CAFA & Critical Assessment of Function Annotation\\
+CC & Cellular Component\\
+CWA & Closed World Assumption\\
+FN & False Negative\\
+FP & False Positive\\
+GBDT & Gradient Boosting Decision Tree\\
+GO & Gene Ontology\\
+IA & Information Accretion\\
+IC & Inferred by Curator\\
+IEA & Inferred from Electronic Annotation\\
+MCC & Matthews Correlation Coefficient\\
+MF & Molecular Function\\
+NaN & Not-a-Number\\
+NAS & Non-traceable Author Statement\\
+ND & No biological Data available\\
+NLP & Natural Language Processing\\
+OWA & Open World Assumption\\
+PDDB & Protein Dimension DB\\
+PLM & Protein Language Model\\
+RNS & Random Negative Sampling\\
+STD & Standard Deviation\\
+TAS & Traceable Author Statement\\
+TN & True Negative\\
+TP & True Positive\\
+TSNE & t-Distributed Stochastic Neighbor Embedding
+\end{tabular}
+}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% Optional
+\appendixtitles{yes} % Changed to "yes" since all appendix sections contain headings.
+\appendixstart
+\appendix
+
+\section[\appendixname~\thesection]{Sampling of Proteins and Categories}
+
+The file \textit{Appendix\_A-Sampling\_of\_proteins\_and\_categories.xlsx} lists the target classes and protein train/test split used across the benchmarks in three sheets:
+\begin{itemize}
+    \item \textit{Sampled Classes}: the 111 target categories (32 MF, 32 BP, and 32 CC GO terms, plus 15 DeepLoc classes).
+    \item \textit{Sampled Train Proteins}: the 74,091 UniProt IDs assigned to the training set.
+    \item \textit{Sampled Test Proteins}: the 39,894 UniProt IDs assigned to the validation set.
+\end{itemize}
+
+\section[\appendixname~\thesection]{Evidence Representation: Timeline and TSNE Visualization}
+
+The file \textit{Appendix\_B-Evidence\_Representation-timeline.png} presents the parameter optimization timeline and t-SNE projection of the evaluated configurations from Experiment 1 (Figure~\ref{figB1}).
+
+\begin{figure}[H]
+%\isPreprints{}{% This command is only used for ``preprints''.
+\begin{adjustwidth}{-\extralength}{0cm}
+\centering
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\includegraphics[width=18.1cm]{figs/Appendix\_B-Evidence\_Representation-timeline.png}
+%\isPreprints{}{% This command is only used for ``preprints''.
+\end{adjustwidth}
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\caption{\textbf{A1 to A3}: Vertical axis represents performance achieved (maximum since Config 1) and horizontal axis represents the number of configurations tried (from 0 to 72). Lines go up when a configuration improves upon the previous best one and stay flat when it does not. \textbf{B1 to B3:} TSNE dimensions were reduced from the parameter configuration used by each model, so that models with similar parameters are grouped together. The grayscale represents CWA (B1), OWA (B2) and Overall (B3) performance. Darker clusters represent higher performance.\label{figB1}}
+\end{figure}
+
+\section[\appendixname~\thesection]{Evidence Representation: All Statistical Results}
+
+The file \textit{Appendix\_C-Evidence\_Representation-results.xlsx} contains the full benchmark outputs from Experiment 1 across two sheets:
+\begin{itemize}
+    \item \textit{Evi. Rep. Results by Ont.}: the best-performing parameter configuration and summary scores (Overall, OWA, and CWA) for each of the five strategies across MF, BP, and CC.
+    \item \textit{Evi. Rep. Results}: all 1,080 evaluated runs (360 per ontology), detailing individual OWA and CWA metrics (Fmax, MCC, AUPRC), aggregated scores, evaluation order, t-SNE coordinates, and parameter configurations.
+\end{itemize}
+
+\section[\appendixname~\thesection]{Soft Label Exploration: Statistical Analysis and Rule Mining}
+
+The file \textit{Appendix\_D-Soft\_Label\_Exploration.xlsx} reports the statistical and rule-mining results from Experiment 2 across four sheets:
+\begin{itemize}
+    \item \textit{1\_Continuous\_Features}: Spearman rank correlations and Benjamini--Hochberg adjusted $p$-values for raw soft labels and engineered group features (pooled and per ontology).
+    \item \textit{2\_Boolean\_Rules}: Mann--Whitney U test results, rank-biserial effect sizes, median score comparisons, and Elite-tier recall for each atomic ordering and separation rule.
+    \item \textit{3\_All\_300\_Tests}: complete evaluation metrics, soft label weights, engineered margins, and rule flags for all 300 runs (100 soft-label sets across MF, BP, and CC).
+    \item \textit{4\_Mined\_Composite\_Rules}: Apriori-mined composite rules with support, confidence, recall, lift, F1 score, and Benjamini--Hochberg adjusted Fisher's exact test $p$-values.
+\end{itemize}
+
+\section[\appendixname~\thesection]{Protein Language Model Benchmarking Results}
+
+The file \textit{Appendix\_E-PLM\_Model\_Tests.xlsx} provides the benchmark results for all 13 evaluated PLMs from Experiment 4 across two sheets:
+\begin{itemize}
+    \item \textit{results\_best}: the highest-scoring GBDT configuration and Overall Score for each PLM across all four tasks (MF, BP, CC, and DeepLoc; 52 rows), along with model size and embedding/input dimensions.
+    \item \textit{results\_all}: complete per-run records across evaluated parameter configurations, including model metadata, GBDT parameters, and all individual OWA, CWA, and overall performance metrics.
+\end{itemize}
+%All appendix sections must be cited in the main text. In the appendices, figures, tables, etc., should be labeled starting with “A”, e.g., Figure A1, Figure A2, etc.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%\isPreprints{}{% This command is only used for ``preprints''.
+\begin{adjustwidth}{-\extralength}{0cm}
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+%\printendnotes[custom] % Un-comment to print a list of endnotes
+
+\reftitle{References}
+
+% Please provide either the correct journal abbreviation (e.g. according to the “The list of Title Word Abbreviations” https://portal.issn.org/ltwa) or the full name of the journal. 
+% Citations and references in the Supplementary Materials are permitted provided that they also appear in the reference list here. 
+
+%=====================================
+% References, variant A: external bibliography
+%=====================================
+\bibliography{bibliog}
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% for journal Sci
+%\reviewreports{\\
+%Reviewer 1 comments and authors’ response\\
+%Reviewer 2 comments and authors’ response\\
+%Reviewer 3 comments and authors’ response
+%}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\PublishersNote{}
+%\isPreprints{}{% This command is only used for ``preprints''.
+\end{adjustwidth}
+%} % If the paper is ``preprints'', please uncomment this parenthesis.
+\end{document}
+
