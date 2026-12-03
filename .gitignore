@@ -1,6 +1,7 @@
 knowledgebase/projects*
 knowledgebase/project_guidelines.md
-
+outputs/*
+data/*
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
