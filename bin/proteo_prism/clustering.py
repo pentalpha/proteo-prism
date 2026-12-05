@@ -22,9 +22,11 @@ class GOCluster:
     freq_min: int
     freq_mean: float
     freq_max: int
+    all_nan_y_pct: dict[str, float] | None = None
+    all_nan_y_with_cond_pct: dict[str, float] | None = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "cluster_id": self.cluster_id,
             "n_terms": self.n_terms,
             "n_proteins": self.n_proteins,
@@ -35,8 +37,15 @@ class GOCluster:
             "freq_min": self.freq_min,
             "freq_mean": round(self.freq_mean, 2),
             "freq_max": self.freq_max,
-            "terms": self.terms,
         }
+        if self.all_nan_y_pct is not None:
+            out["all_nan_y_pct"] = {k: round(v, 4) for k, v in self.all_nan_y_pct.items()}
+        if self.all_nan_y_with_cond_pct is not None:
+            out["all_nan_y_with_cond_pct"] = {
+                k: round(v, 4) for k, v in self.all_nan_y_with_cond_pct.items()
+            }
+        out["terms"] = self.terms
+        return out
 
 
 def _wcss_optimal_1d_cut(

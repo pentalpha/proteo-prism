@@ -3,10 +3,10 @@ import json
 
 import numpy as np
 
-from pddb_lib.gene_ontology import CWA_DATASET_NAME, OWA_DATASET_NAME, calc_normalized_y_pred
-from pddb_lib.custom_statistics import run_statistics, get_sorting_score
+from proteo_prism.gene_ontology import CWA_DATASET_NAME, OWA_DATASET_NAME, calc_normalized_y_pred
+from proteo_prism.custom_statistics import run_statistics, get_sorting_score
 
-'''
+r'''
 python bin\evidence_exploration-optimize.py N_TARGETS MIN_ANNOTATIONS MAX_TRAIN_PROTEINS Y_DATASET_NAME USE_RANDOM_NEGATIVE_SAMPLING TEST_DIR <[<embedding_path>:col1,col2,...],...> 
 '''
 
@@ -98,4 +98,79 @@ def run_eval(datasets_by_ont, y_preds, params_dict, go_ia_dict, parents_dict, ch
     eval_metrics["parameters"] = json.dumps(params_dict, ensure_ascii=False)
     return eval_metrics
 
-go_ia_path = "input_data/go_ia.tsv"
+go_ia_path = "data/go_ia.tsv"
+
+
+def evaluate_predictions_filtered(
+    y_pred: np.ndarray,
+    labels: list[str],
+    y_eval_cafa: np.ndarray,
+    y_eval_owa: np.ndarray,
+    weights: np.ndarray,
+    parents_dict: dict | None = None,
+    children_dict: dict | None = None,
+    go_sortings_ont: dict | None = None,
+    is_deeploc: bool = False,
+    min_positives: int = 5,
+) -> dict:
+    """
+    Normalize GO predictions on the full label set (if GO task), filter out columns
+    with fewer than `min_positives` positive examples exclusively for metric computation,
+    and compute the 6 official PDDB 2 metrics + Overall Score.
+    """
+    if not is_deeploc and parents_dict is not None and children_dict is not None and go_sortings_ont is not None:
+        y_pred_eval = calc_normalized_y_pred(
+            y_pred, labels, parents_dict, children_dict, go_sortings_ont
+        )
+    else:
+        y_pred_eval = y_pred
+
+    pos_counts = np.sum(y_eval_cafa >= 1.0, axis=0)
+    valid_col_mask = pos_counts >= min_positives
+    n_total = len(labels)
+    n_valid = int(np.sum(valid_col_mask))
+    excluded_labels = [lbl for lbl, keep in zip(labels, valid_col_mask.tolist()) if not keep]
+
+    if n_valid == 0:
+        raise ValueError(
+            f"Zero target columns met min_positives={min_positives} (max column positives={int(np.max(pos_counts)) if n_total else 0})."
+        )
+
+    raw_stats = run_statistics(
+        y_pred_eval[:, valid_col_mask],
+        y_eval_cafa[:, valid_col_mask],
+        y_eval_owa[:, valid_col_mask],
+        weights[valid_col_mask],
+    )
+    overall_score = float(get_sorting_score(raw_stats))
+
+    owa_mcc = float(raw_stats["OWA Weighted MCC"])
+    owa_auprc = float(raw_stats["OWA Weighted AUPRC"])
+    owa_fmax = float(raw_stats["OWA Fmax (Inverse-Weighted)"])
+    cwa_mcc = float(raw_stats["CAFA Weighted MCC"])
+    cwa_auprc = float(raw_stats["CAFA AUPRC"])
+    cwa_fmax = float(raw_stats["CAFA Weighted Fmax"])
+
+    # If OWA AUPRC returned NaN (e.g. if zero columns had explicit negative 0.0 in OWA slice), recompute overall safely
+    finite_vals = [v for v in [owa_mcc, owa_auprc, owa_fmax, cwa_mcc, cwa_auprc, cwa_fmax] if not np.isnan(v)]
+    if np.isnan(overall_score) and finite_vals:
+        overall_score = float(np.mean(finite_vals))
+
+    owa_vals = [v for v in [owa_mcc, owa_auprc, owa_fmax] if not np.isnan(v)]
+    cwa_vals = [v for v in [cwa_mcc, cwa_auprc, cwa_fmax] if not np.isnan(v)]
+
+    return {
+        "OWA MCC": round(owa_mcc, 6) if not np.isnan(owa_mcc) else None,
+        "OWA AUPRC": round(owa_auprc, 6) if not np.isnan(owa_auprc) else None,
+        "OWA Fmax": round(owa_fmax, 6) if not np.isnan(owa_fmax) else None,
+        "CWA MCC": round(cwa_mcc, 6) if not np.isnan(cwa_mcc) else None,
+        "CWA AUPRC": round(cwa_auprc, 6) if not np.isnan(cwa_auprc) else None,
+        "CWA Fmax": round(cwa_fmax, 6) if not np.isnan(cwa_fmax) else None,
+        "OWA Score": round(float(np.mean(owa_vals)), 6) if owa_vals else None,
+        "CWA Score": round(float(np.mean(cwa_vals)), 6) if cwa_vals else None,
+        "Overall Score": round(overall_score, 6),
+        "n_total_columns": n_total,
+        "n_evaluated_columns": n_valid,
+        "n_excluded_columns": n_total - n_valid,
+        "excluded_columns": excluded_labels,
+    }

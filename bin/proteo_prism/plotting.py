@@ -211,3 +211,62 @@ def plot_combined_overview(
     fig.tight_layout()
     fig.savefig(out_path, dpi=200, bbox_inches="tight")
     plt.close(fig)
+
+
+def plot_all_nan_profile(
+    clusters_by_ont: dict[str, list[GOCluster]],
+    min_c_size: int,
+    max_c_size: int,
+    out_path: Path,
+) -> None:
+    """Plot the percentage of all-NaN rows in Y across clusters (Train folds vs Test) for each ontology."""
+    onts = [o for o, clist in clusters_by_ont.items() if clist and clist[0].all_nan_y_pct is not None]
+    if not onts:
+        return
+
+    fig, axes = plt.subplots(1, len(onts), figsize=(6.3 * len(onts), 5.4), squeeze=False)
+    for col_idx, ont in enumerate(onts):
+        ax = axes[0, col_idx]
+        clusters = clusters_by_ont[ont]
+        x = np.arange(len(clusters))
+
+        fold_keys = [k for k in clusters[0].all_nan_y_pct.keys() if k.startswith("split_")]
+        owa_train_mean = np.array([
+            float(np.mean([c.all_nan_y_pct[k] for k in fold_keys])) for c in clusters
+        ])
+        owa_test = np.array([float(c.all_nan_y_pct.get("test", np.nan)) for c in clusters])
+
+        ax.plot(x, owa_train_mean, color="#1d4e89", linewidth=1.8, marker="o", markersize=3.5, label="Y_owa All-NaN % (Train Splits Mean)")
+        ax.plot(x, owa_test, color="#d94841", linewidth=1.4, linestyle="--", marker="s", markersize=3.0, alpha=0.85, label="Y_owa All-NaN % (Test)")
+
+        if clusters[0].all_nan_y_with_cond_pct is not None:
+            soft_train_mean = np.array([
+                float(np.mean([c.all_nan_y_with_cond_pct[k] for k in fold_keys])) for c in clusters
+            ])
+            ax.plot(x, soft_train_mean, color="#2a9d8f", linewidth=1.6, marker="^", markersize=3.2, label="Y_soft (+Cond NOT) All-NaN % (Train)")
+
+        ax.set_ylim(0, 102)
+        ax.set_xlabel("Clusters (ordered by Mean IA)", fontsize=10, fontweight="bold")
+        ax.set_ylabel("All-NaN Rows in Y (%)", fontsize=10, fontweight="bold")
+        ax.set_title(
+            f"{ONTOLOGY_CONFIG[ont]['label']}\n"
+            f"{len(clusters)} clusters ([{min_c_size}, {max_c_size}] terms) | "
+            f"Median OWA All-NaN: {float(np.median(owa_train_mean)):.1f}%",
+            fontsize=10.8,
+            fontweight="bold",
+        )
+        ax.grid(True, linestyle="--", alpha=0.35)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.legend(loc="lower right", fontsize=8.0, framealpha=0.92)
+
+    fig.suptitle(
+        f"Share of Uninformative (100% NaN) Protein Rows per Cluster  "
+        f"[cluster bounds: {min_c_size}–{max_c_size} terms]",
+        fontsize=13,
+        fontweight="bold",
+        y=1.02,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)

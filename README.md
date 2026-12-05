@@ -57,3 +57,27 @@ Saídas geradas em `outputs/splits/protein_split-test_perc={TEST_PERC}-splits={N
 - `train_ids.txt`, `test_ids.txt` e `split_0_ids.txt` .. `split_{N_SPLITS-1}_ids.txt` — Listas de IDs UniProt por partição
 - `split_summary.json` — Parâmetros, data de corte cronológico, contagens por ontologia/cluster e checagens de integridade (vazamento inter-fold = 0)
 - `split_mosaic.png` — Figura mosaico (Marimekko) explicando a composição funcional, o corte temporal Swiss-Prot e a distribuição dos clusters UniRef90 entre todas as partições
+
+### Clusters significativos, datasets semi-prontos e Treinamento — Fase 1
+
+1. **Seleção de clusters significativos (`significant<k>.json`):** seleciona $k$ clusters representativos via PAM $k$-Medoids no espaço padronizado `log10(freq_mean) × ia_mean`, salvando diretamente na pasta do clustering:
+
+```bash
+./env/bin/python bin/select_significant_clusters.py \
+  --clustering-dir outputs/go_clusterings/clustering-40-24-32 \
+  --n-select 1
+```
+
+2. **Preparação de features e targets semi-prontos (`prepared_features/` e `prepared_targets/`):** materializa Parquets por split (`fold_0..4_{train,val}.parquet` e `test.parquet`) contendo os embeddings `esm2_150` (`mean`, `parti`, `std`, `max`) e matrizes de targets alinhadas na mesma ordem de proteínas:
+
+```bash
+./env/bin/python bin/prepare_training_datasets.py \
+  --clustering-dir outputs/go_clusterings/clustering-40-24-32 \
+  --significant-k 1
+```
+
+3. **Pipeline de Treinamento — Fase 1 (`MF`, `BP`, `CC` e `DEEPLOC`):** executa o treinamento 5-fold com Py-Boost (GPU), *soft labeling*, *conditional negatives*, subamostragem de linhas `all-NaN` no treino (`0.05 × n_not_all_nan`) seguida de RNS com semente fixa (mantendo 100% das linhas em validação e teste), salvamento incremental por split, gráficos de progresso em tempo real e geração automática de `stats.json` e relatório Markdown em `outputs/reports/`:
+
+```bash
+bash experiment_scripts/run_phase1_training.sh
+```
