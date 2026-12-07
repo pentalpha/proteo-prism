@@ -53,28 +53,32 @@ def _build_metrics_markdown_table(tasks_stats: dict, macro_row: dict, section_ke
             + " |"
         )
 
+    n_groups = len(tasks_stats)
     macro_vals = [_fmt_pct(macro_row.get(col)) for col in METRIC_COLUMNS]
     macro_vals[-1] = f"**{macro_vals[-1]}**"
     lines.append(
-        "| **Macro Mean** | *All 4 tasks* | — | " + " | ".join(macro_vals) + " |"
+        f"| **Macro Mean** | *{n_groups} trained group(s)* | — | " + " | ".join(macro_vals) + " |"
     )
     return "\n".join(lines)
 
 
 def _build_fold_summary_table(tasks_stats: dict) -> str:
     lines = [
-        "| Task | Cluster | Mean Trees | Total Fit Time (s) | Fold Mean Overall | Fold Std Overall | Fold Mean OWA Score | Fold Mean CWA Score |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
+        "| Task | Cluster | Splits Trained | Mean Trees | Total Fit Time (s) | OOF Main Overall | Split Mean ± Std | Split Mean OWA | Split Mean CWA |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for task_name, t_info in tasks_stats.items():
         f_mean = t_info["cv_folds_mean"]
         f_std = t_info["cv_folds_std"]
+        oof_m = t_info["oof_validation_combined"]
         folds = t_info["cv_folds"]
-        mean_trees = float(np.mean([f["best_trees"] for f in folds]))
-        total_fit = float(np.sum([f["fit_time_sec"] for f in folds]))
+        splits_str = ", ".join(str(f["fold"]) for f in folds)
+        mean_trees = float(np.mean([f["best_trees"] for f in folds])) if folds else 0.0
+        total_fit = float(np.sum([f["fit_time_sec"] for f in folds])) if folds else 0.0
         lines.append(
-            f"| **{task_name}** | `{t_info['cluster_id']}` | {mean_trees:.1f} | {total_fit:.1f}s | "
-            f"**{_fmt_pct(f_mean.get('Overall Score'))}** | ±{_fmt_pct(f_std.get('Overall Score'))} | "
+            f"| **{task_name}** | `{t_info['cluster_id']}` | `{splits_str}` | {mean_trees:.1f} | {total_fit:.1f}s | "
+            f"**{_fmt_pct(oof_m.get('Overall Score'))}** | "
+            f"{_fmt_pct(f_mean.get('Overall Score'))} ± {_fmt_pct(f_std.get('Overall Score'))} | "
             f"{_fmt_pct(f_mean.get('OWA Score'))} | {_fmt_pct(f_mean.get('CWA Score'))} |"
         )
     return "\n".join(lines)
@@ -118,10 +122,15 @@ def _build_hyperparameters_section(configs_used: dict) -> str:
     blocks.append("### GBDT Parameters (`best_gbdt_params.csv`)\n")
     blocks.append("| Task | " + " | ".join(f"`{k}`" for k in gbdt_keys) + " |")
     blocks.append("|---|" + "---:|" * len(gbdt_keys))
+    seen_base: set[str] = set()
     for task_name, cfg in configs_used.items():
+        base_label = cfg.get("base_ontology", task_name)
+        if base_label in seen_base:
+            continue
+        seen_base.add(base_label)
         gp = cfg["gbdt_params"]
         vals = [str(gp.get(k, "—")) for k in gbdt_keys]
-        blocks.append(f"| **{task_name}** | " + " | ".join(vals) + " |")
+        blocks.append(f"| **{base_label}** | " + " | ".join(vals) + " |")
 
     soft_keys = [
         "phylo",
@@ -133,23 +142,34 @@ def _build_hyperparameters_section(configs_used: dict) -> str:
         "phylo_not",
         "Random Falses Min Perc",
     ]
-    blocks.append("\n### Soft Labeling & Random Negative Sampling (`soft_labeling_best_values.csv`)\n")
-    blocks.append("| Ontology | " + " | ".join(f"`{k}`" for k in soft_keys) + " |")
-    blocks.append("|---|" + "---:|" * len(soft_keys))
+    soft_rows: list[str] = []
+    seen_soft: set[str] = set()
     for task_name, cfg in configs_used.items():
+        base_label = cfg.get("base_ontology", task_name)
+        if base_label in seen_soft:
+            continue
         sc = cfg.get("soft_labeling")
         if not sc:
             continue
+        seen_soft.add(base_label)
         vals = [f"{sc[k]:.2f}" if k in sc else "—" for k in soft_keys]
-        blocks.append(f"| **{task_name}** | " + " | ".join(vals) + " |")
+        soft_rows.append(f"| **{base_label}** | " + " | ".join(vals) + " |")
+
+    if soft_rows:
+        blocks.append("\n### Soft Labeling & Random Negative Sampling (`soft_labeling_best_values.csv`)\n")
+        blocks.append("| Ontology | " + " | ".join(f"`{k}`" for k in soft_keys) + " |")
+        blocks.append("|---|" + "---:|" * len(soft_keys))
+        blocks.extend(soft_rows)
 
     return "\n".join(blocks)
 
 
 def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
-    """Render a side-by-side comparison of Test Ensemble vs OOF Validation metrics across tasks."""
+    """Render side-by-side comparison of Main OOF Validation vs. Chronological Test metrics."""
     tasks_stats = stats_dict["statistics"]["tasks"]
     task_names = list(tasks_stats.keys())
+    active_splits = stats_dict.get("active_splits", [])
+    n_act = len(active_splits) if active_splits else stats_dict["n_samples"]["n_splits"]
 
     fig, (ax_overall, ax_detail) = plt.subplots(
         1, 2, figsize=(14.5, 5.6), gridspec_kw={"width_ratios": [1.0, 1.35]}
@@ -157,14 +177,46 @@ def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
 
     x = np.arange(len(task_names))
     w = 0.25
-    oof_scores = [100.0 * (tasks_stats[t]["oof_validation_combined"]["Overall Score"] or 0.0) for t in task_names]
-    test_scores = [100.0 * (tasks_stats[t]["test_ensemble"]["Overall Score"] or 0.0) for t in task_names]
-    fold_means = [100.0 * (tasks_stats[t]["cv_folds_mean"]["Overall Score"] or 0.0) for t in task_names]
-    fold_stds = [100.0 * (tasks_stats[t]["cv_folds_std"]["Overall Score"] or 0.0) for t in task_names]
+    oof_scores = [
+        100.0 * (tasks_stats[t]["oof_validation_combined"]["Overall Score"] or 0.0)
+        for t in task_names
+    ]
+    fold_means = [
+        100.0 * (tasks_stats[t]["cv_folds_mean"]["Overall Score"] or 0.0)
+        for t in task_names
+    ]
+    fold_stds = [
+        100.0 * (tasks_stats[t]["cv_folds_std"]["Overall Score"] or 0.0)
+        for t in task_names
+    ]
+    test_scores = [
+        100.0 * (tasks_stats[t]["test_ensemble"]["Overall Score"] or 0.0)
+        for t in task_names
+    ]
 
-    b1 = ax_overall.bar(x - w, fold_means, w, yerr=fold_stds, capsize=3, color="#4a7c9b", label="5-Fold Mean ± Std (Val)")
-    b2 = ax_overall.bar(x, oof_scores, w, color="#2a9d8f", label="Combined OOF (Val)")
-    b3 = ax_overall.bar(x + w, test_scores, w, color="#d94841", label="5-Model Ensemble (Test)")
+    b1 = ax_overall.bar(
+        x - w,
+        oof_scores,
+        w,
+        color="#2a9d8f",
+        label=f"Main Val: Combined OOF ({n_act} splits)",
+    )
+    b2 = ax_overall.bar(
+        x,
+        fold_means,
+        w,
+        yerr=fold_stds,
+        capsize=3,
+        color="#4a7c9b",
+        label=f"Split Mean ± Std ({n_act} splits)",
+    )
+    b3 = ax_overall.bar(
+        x + w,
+        test_scores,
+        w,
+        color="#d94841",
+        label=f"Time-Split Test Ensemble ({n_act} models)",
+    )
 
     for bars in (b1, b2, b3):
         for bar in bars:
@@ -180,36 +232,55 @@ def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
             )
 
     ax_overall.set_xticks(x)
-    ax_overall.set_xticklabels([f"{t}\n({tasks_stats[t]['cluster_id']})" for t in task_names], fontsize=9.5, fontweight="bold")
+    ax_overall.set_xticklabels(
+        [f"{t}\n({tasks_stats[t]['cluster_id']})" for t in task_names],
+        fontsize=9.2,
+        fontweight="bold",
+    )
     ax_overall.set_ylabel("Overall Score (%)", fontsize=10.5, fontweight="bold")
-    ax_overall.set_ylim(0, 105)
-    ax_overall.set_title("A. Overall Score: Cross-Validation vs. Chronological Test", fontsize=11, fontweight="bold")
+    ax_overall.set_ylim(0, 106)
+    ax_overall.set_title(
+        "A. Main OOF Validation vs. Chronological Time-Split Test",
+        fontsize=11,
+        fontweight="bold",
+    )
     ax_overall.grid(True, axis="y", linestyle="--", alpha=0.35)
     ax_overall.spines["top"].set_visible(False)
     ax_overall.spines["right"].set_visible(False)
-    ax_overall.legend(loc="lower right", fontsize=8.3, framealpha=0.92)
+    ax_overall.legend(loc="lower right", fontsize=8.2, framealpha=0.92)
 
-    # Panel B: 6 individual metrics on the Test Ensemble per task
+    # Panel B: 6 individual OOF Validation metrics per trained group (main validation stats)
     indiv_metrics = ["OWA MCC", "OWA AUPRC", "OWA Fmax", "CWA MCC", "CWA AUPRC", "CWA Fmax"]
     palette = ["#1d4e89", "#2a9d8f", "#68b684", "#e9c46a", "#f4a261", "#e76f51"]
     m_x = np.arange(len(indiv_metrics))
     bar_w = 0.8 / max(1, len(task_names))
 
     for t_idx, t_name in enumerate(task_names):
-        t_m = tasks_stats[t_name]["test_ensemble"]
+        t_m = tasks_stats[t_name]["oof_validation_combined"]
         vals = [100.0 * (t_m.get(m_name) or 0.0) for m_name in indiv_metrics]
         offset = (t_idx - (len(task_names) - 1) / 2.0) * bar_w
-        ax_detail.bar(m_x + offset, vals, bar_w * 0.94, label=t_name, color=palette[t_idx % len(palette)], alpha=0.9)
+        ax_detail.bar(
+            m_x + offset,
+            vals,
+            bar_w * 0.94,
+            label=f"{t_name} ({tasks_stats[t_name]['cluster_id']})",
+            color=palette[t_idx % len(palette)],
+            alpha=0.9,
+        )
 
     ax_detail.set_xticks(m_x)
     ax_detail.set_xticklabels(indiv_metrics, rotation=20, ha="right", fontsize=9.2, fontweight="bold")
-    ax_detail.set_ylabel("Metric Score (%)", fontsize=10.5, fontweight="bold")
+    ax_detail.set_ylabel("OOF Validation Score (%)", fontsize=10.5, fontweight="bold")
     ax_detail.set_ylim(0, 105)
-    ax_detail.set_title("B. Chronological Test Breakdown Across All 6 Metrics", fontsize=11, fontweight="bold")
+    ax_detail.set_title(
+        "B. Main Out-of-Fold (OOF) Validation Breakdown Across All 6 Metrics",
+        fontsize=11,
+        fontweight="bold",
+    )
     ax_detail.grid(True, axis="y", linestyle="--", alpha=0.35)
     ax_detail.spines["top"].set_visible(False)
     ax_detail.spines["right"].set_visible(False)
-    ax_detail.legend(loc="lower right", fontsize=8.8, ncol=2, framealpha=0.92)
+    ax_detail.legend(loc="lower right", fontsize=8.4, ncol=min(2, len(task_names)), framealpha=0.92)
 
     fig.suptitle(
         f"Proteo-Prism Experiment Summary — {stats_dict['experiment_name']}",
@@ -238,6 +309,12 @@ def generate_experiment_report(
         if experiment_dir.is_relative_to(project_root)
         else str(experiment_dir)
     )
+    active_splits = stats_dict.get("active_splits", list(range(samples["n_splits"])))
+    rep_perc = stats_dict.get("rep_perc")
+    if rep_perc is not None:
+        rep_desc = f"{100.0 * float(rep_perc):g}% per ontology ({stats_dict.get('significant_file', '')})"
+    else:
+        rep_desc = str(stats_dict.get("significant_file", "N/A"))
 
     replacements = {
         "{{EXPERIMENT_NAME}}": stats_dict["experiment_name"],
@@ -247,7 +324,11 @@ def generate_experiment_report(
         "{{TOTAL_RUNTIME}}": f"{stats_dict['total_runtime_sec']:.1f}s",
         "{{PLM_MODEL}}": stats_dict["plm_model"],
         "{{CLUSTERING_NAME}}": stats_dict["clustering_name"],
+        "{{REP_SELECTION_DESC}}": rep_desc,
         "{{SPLIT_NAME}}": stats_dict["split_name"],
+        "{{ACTIVE_SPLITS_STR}}": ", ".join(f"split_{k}" for k in active_splits),
+        "{{N_ACTIVE_SPLITS}}": str(len(active_splits)),
+        "{{TASKS_TRAINED_STR}}": ", ".join(stats_dict.get("tasks_trained", list(stats_dict["statistics"]["tasks"].keys()))),
         "{{MIN_EVAL_POSITIVES}}": str(stats_dict["min_eval_positives"]),
         "{{EXPERIMENT_REL_DIR}}": exp_rel,
         "{{TOTAL_SPLIT_PROTEINS}}": f"{samples['total_split_proteins']:,}",
@@ -259,15 +340,15 @@ def generate_experiment_report(
         "{{DEEPLOC_TRAIN_PROTEINS}}": f"{samples['deeploc_train_proteins']:,}",
         "{{DEEPLOC_TEST_PROTEINS}}": f"{samples['deeploc_test_proteins']:,}",
         "{{TASK_CONFIG_TABLE}}": _build_task_config_table(stats_dict),
-        "{{TEST_METRICS_TABLE}}": _build_metrics_markdown_table(
-            stats_dict["statistics"]["tasks"],
-            stats_dict["statistics"]["macro_average_test"],
-            "test_ensemble",
-        ),
         "{{OOF_METRICS_TABLE}}": _build_metrics_markdown_table(
             stats_dict["statistics"]["tasks"],
             stats_dict["statistics"]["macro_average_oof_val"],
             "oof_validation_combined",
+        ),
+        "{{TEST_METRICS_TABLE}}": _build_metrics_markdown_table(
+            stats_dict["statistics"]["tasks"],
+            stats_dict["statistics"]["macro_average_test"],
+            "test_ensemble",
         ),
         "{{FOLD_SUMMARY_TABLE}}": _build_fold_summary_table(stats_dict["statistics"]["tasks"]),
         "{{HYPERPARAMETERS_SECTION}}": _build_hyperparameters_section(stats_dict["configs_used"]),
@@ -281,4 +362,3 @@ def generate_experiment_report(
     report_path = reports_dir / f"{stats_dict['experiment_name']}.md"
     report_path.write_text(rendered, encoding="utf-8")
     return report_path
-

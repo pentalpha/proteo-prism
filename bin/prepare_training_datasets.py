@@ -37,13 +37,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--clustering-dir",
         type=Path,
-        default=PROJECT_ROOT / "outputs" / "go_clusterings" / "clustering-40-64-128",
+        default=PROJECT_ROOT / "outputs" / "go_clusterings" / "clustering-40-20-30",
         help="GO clustering directory from FuncA",
     )
     parser.add_argument(
         "--split-dir",
         type=Path,
-        default=PROJECT_ROOT / "outputs" / "splits" / "protein_split-test_perc=0.10-splits=5-2026-12-03",
+        default=PROJECT_ROOT / "outputs" / "splits" / "protein_split-test_perc=0.08-splits=5-2026-12-03",
         help="Protein split directory from FuncB",
     )
     parser.add_argument(
@@ -53,15 +53,28 @@ def parse_args() -> argparse.Namespace:
         help="Embedding file prefix (`<plm_tag>.<pooling>.parquet` in data/pddb2/)",
     )
     parser.add_argument(
+        "--rep-perc",
+        type=float,
+        default=0.08,
+        help="Percentage of representative clusters per ontology to prepare (default 0.08 = 8%%; ignored if --significant-k or --all-clusters)",
+    )
+    parser.add_argument(
         "--significant-k",
         type=int,
-        default=1,
-        help="Prepare GO clusters listed in `<clustering_dir>/significant<k>.json` (ignored if --all-clusters)",
+        default=None,
+        help="Explicit fixed k representative clusters per ontology (overrides --rep-perc)",
+    )
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        choices=["MF", "BP", "CC", "DEEPLOC"],
+        default=["MF", "BP", "CC", "DEEPLOC"],
+        help="Tasks to prepare target matrices for",
     )
     parser.add_argument(
         "--all-clusters",
         action="store_true",
-        help="Prepare target matrices for ALL GO clusters in `clusters.json` instead of only `significant<k>`",
+        help="Prepare target matrices for ALL GO clusters in `clusters.json` instead of only representative clusters",
     )
     parser.add_argument(
         "--prepared-targets-root",
@@ -87,18 +100,38 @@ def main() -> None:
         overwrite=args.overwrite,
     )
 
+    go_onts = [t.lower() for t in args.tasks if t in ("MF", "BP", "CC")]
+    include_deeploc = "DEEPLOC" in args.tasks
+
     cluster_ids_by_ont: dict[str, list[str]] | None = None
     if not args.all_clusters:
-        sig_json_path, _ = generate_significant_for_clustering_dir(
-            clustering_dir=args.clustering_dir,
-            n_select=args.significant_k,
-            overwrite=False,
-        )
-        sig_data = json.loads(sig_json_path.read_text(encoding="utf-8"))
+        if go_onts:
+            sig_json_path, _ = generate_significant_for_clustering_dir(
+                clustering_dir=args.clustering_dir,
+                n_select=args.significant_k,
+                rep_perc=None if args.significant_k is not None else args.rep_perc,
+                ontologies=go_onts,
+                overwrite=False,
+            )
+            sig_data = json.loads(sig_json_path.read_text(encoding="utf-8"))
+            cluster_ids_by_ont = {
+                ont: sig_data["ontologies"][ont]["selected_cluster_ids"]
+                for ont in go_onts
+                if ont in sig_data["ontologies"]
+            }
+        else:
+            cluster_ids_by_ont = {}
+    else:
+        clusters_json = json.loads((args.clustering_dir / "clusters.json").read_text(encoding="utf-8"))
         cluster_ids_by_ont = {
-            ont: info["selected_cluster_ids"]
-            for ont, info in sig_data["ontologies"].items()
+            ont: [c["cluster_id"] for c in clusters_json["ontologies"][ont]["clusters"]]
+            for ont in go_onts
+            if ont in clusters_json["ontologies"]
         }
+
+    # Explicitly exclude unselected GO ontologies so we only expand requested tasks
+    for unused_ont in {"mf", "bp", "cc"} - set(go_onts):
+        cluster_ids_by_ont[unused_ont] = []
 
     prepare_target_parquets(
         split_dir=args.split_dir,
@@ -107,7 +140,7 @@ def main() -> None:
         data_dir=args.data_dir,
         prepared_targets_root=args.prepared_targets_root,
         cluster_ids_by_ont=cluster_ids_by_ont,
-        include_deeploc=True,
+        include_deeploc=include_deeploc,
         overwrite=args.overwrite,
     )
 

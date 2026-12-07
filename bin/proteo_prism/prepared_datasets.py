@@ -102,12 +102,11 @@ def prepare_feature_parquets(
     train_pool = full_df.filter(pl.col("partition") == "train").sort("id")
     test_pool = full_df.filter(pl.col("partition") == "test").sort("id")
 
-    # 1. Test feature parquets (full GO universe + DeepLoc subset)
+    # 1. Test feature parquet (unified Swiss-Prot split universe across GO + DeepLoc)
     test_pool.select(feat_cols).write_parquet(out_dir / "test.parquet")
-    dl_test_pool = test_pool.filter(pl.col("in_deeploc")).sort("id")
-    dl_test_pool.select(feat_cols).write_parquet(out_dir / "deeploc_test.parquet")
+    dl_test_count = int(test_pool["in_deeploc"].sum())
 
-    # 2. Per-split Train & Validation feature parquets
+    # 2. Per-split Train & Validation feature parquets (unified across GO + DeepLoc)
     fold_counts: dict[str, dict[str, int]] = {}
     for k in range(n_splits):
         f_tr = train_pool.filter(pl.col("split_id") != k).sort("id")
@@ -115,20 +114,18 @@ def prepare_feature_parquets(
         f_tr.select(feat_cols).write_parquet(out_dir / f"fold_{k}_train.parquet")
         f_va.select(feat_cols).write_parquet(out_dir / f"fold_{k}_val.parquet")
 
-        dl_tr = f_tr.filter(pl.col("in_deeploc")).sort("id")
-        dl_va = f_va.filter(pl.col("in_deeploc")).sort("id")
-        dl_tr.select(feat_cols).write_parquet(out_dir / f"deeploc_fold_{k}_train.parquet")
-        dl_va.select(feat_cols).write_parquet(out_dir / f"deeploc_fold_{k}_val.parquet")
+        dl_tr_count = int(f_tr["in_deeploc"].sum())
+        dl_va_count = int(f_va["in_deeploc"].sum())
 
         fold_counts[f"fold_{k}"] = {
             "train_rows": f_tr.height,
             "val_rows": f_va.height,
-            "deeploc_train_rows": dl_tr.height,
-            "deeploc_val_rows": dl_va.height,
+            "deeploc_train_rows": dl_tr_count,
+            "deeploc_val_rows": dl_va_count,
         }
         print(
             f"  [features fold_{k}] train={f_tr.height:,}, val={f_va.height:,} "
-            f"(deeploc train={dl_tr.height:,}, val={dl_va.height:,})"
+            f"(deeploc listed: train={dl_tr_count:,}, val={dl_va_count:,})"
         )
 
     manifest = {
@@ -141,7 +138,7 @@ def prepare_feature_parquets(
         "train_rows": train_pool.height,
         "test_rows": test_pool.height,
         "deeploc_train_rows": int(train_pool["in_deeploc"].sum()),
-        "deeploc_test_rows": dl_test_pool.height,
+        "deeploc_test_rows": dl_test_count,
         "folds": fold_counts,
         "elapsed_sec": round(time.time() - t0, 2),
     }
@@ -456,10 +453,22 @@ def prepare_target_parquets(
                 print(f"  Saved target parquets -> {c_dir} ({len(terms)} terms)")
             print(f"  Finished {ont_lower.upper()} target preparation in {time.time() - t0:.1f}s")
 
-    # Prepare DeepLoc semi-ready target parquets (aligned 1-to-1 with deeploc_*.parquet)
+    # Prepare DeepLoc semi-ready target parquets aligned 1-to-1 with unified `test`/`fold_*` parquets.
+    # Proteins NOT listed in `deeploc.parquet` receive NaN across all 15 columns in `y_owa`/`y_soft`
+    # (so they are erased from training via all-NaN filtering and masked in OWA evaluation),
+    # and 0.0 in `y_cwa` for Closed-World Assumption evaluation.
     if include_deeploc:
         dl_out_dir = prepared_targets_root / split_dir.name / "deeploc"
-        if (dl_out_dir / "meta.json").exists() and not overwrite:
+        dl_meta_path = dl_out_dir / "meta.json"
+        existing_v2 = False
+        if dl_meta_path.exists():
+            try:
+                existing_meta = json.loads(dl_meta_path.read_text(encoding="utf-8"))
+                existing_v2 = existing_meta.get("format_version") == 2
+            except Exception:
+                existing_v2 = False
+
+        if existing_v2 and not overwrite:
             print(f"[skip] DeepLoc target matrices already exist at {dl_out_dir}")
         else:
             dl_out_dir.mkdir(parents=True, exist_ok=True)
@@ -468,49 +477,41 @@ def prepare_target_parquets(
             )
             categories = [c for c in dl_raw.columns if c != "id"]
             n_cats = len(categories)
-            arr_dtype = pl.Array(pl.Float32, n_cats)
 
-            def _write_dl_slice(feat_file: Path, out_file: Path) -> int:
-                seq_ids = pl.read_parquet(feat_file, columns=["id"])["id"].to_list()
+            def _write_dl_slice(seq_ids: list[str], out_file: Path) -> None:
                 order_df = pl.DataFrame(
                     {"id": seq_ids, "_ord": np.arange(len(seq_ids), dtype=np.int32)}
                 )
-                aligned = order_df.join(dl_raw, on="id", how="inner").sort("_ord")
-                if aligned.height != len(seq_ids):
-                    raise RuntimeError(
-                        f"DeepLoc sequence mismatch on {feat_file}: {aligned.height} vs {len(seq_ids)}"
-                    )
-                y_mat = aligned.select([pl.col(c).cast(pl.Float32) for c in categories]).to_numpy()
-                pl.DataFrame(
-                    {
-                        "id": seq_ids,
-                        "y": pl.Series("y", y_mat, dtype=arr_dtype),
-                    }
-                ).write_parquet(out_file)
-                return len(seq_ids)
+                aligned = order_df.join(dl_raw, on="id", how="left").sort("_ord")
+                # Cast nulls (unlisted proteins) to IEEE-754 float32 NaN
+                y_owa = (
+                    aligned.select([pl.col(c).cast(pl.Float32).fill_null(float("nan")) for c in categories])
+                    .to_numpy()
+                    .astype(np.float32, copy=False)
+                )
+                y_cwa = np.nan_to_num(y_owa, nan=0.0).astype(np.float32, copy=False)
+                _write_go_target_parquet(out_file, seq_ids, y_cwa, y_owa, y_owa)
 
-            _write_dl_slice(features_dir / "deeploc_test.parquet", dl_out_dir / "test_targets.parquet")
+            _write_dl_slice(test_ids, dl_out_dir / "test_targets.parquet")
             for k in range(n_splits):
-                _write_dl_slice(
-                    features_dir / f"deeploc_fold_{k}_train.parquet",
-                    dl_out_dir / f"fold_{k}_train_targets.parquet",
-                )
-                _write_dl_slice(
-                    features_dir / f"deeploc_fold_{k}_val.parquet",
-                    dl_out_dir / f"fold_{k}_val_targets.parquet",
-                )
+                _write_dl_slice(fold_train_ids[k], dl_out_dir / f"fold_{k}_train_targets.parquet")
+                _write_dl_slice(fold_val_ids[k], dl_out_dir / f"fold_{k}_val_targets.parquet")
 
             dl_meta = {
+                "format_version": 2,
                 "cluster_id": "deeploc_all",
                 "ontology": "DEEPLOC",
                 "n_terms": n_cats,
                 "terms": categories,
                 "weights": [1.0] * n_cats,
             }
-            (dl_out_dir / "meta.json").write_text(
+            dl_meta_path.write_text(
                 json.dumps(dl_meta, indent=2) + "\n", encoding="utf-8"
             )
-            print(f"  Saved DeepLoc target parquets -> {dl_out_dir} ({n_cats} categories)")
+            print(
+                f"  Saved unified DeepLoc target parquets (unlisted proteins = NaN) -> "
+                f"{dl_out_dir} ({n_cats} categories)"
+            )
 
     return out_base
 
@@ -553,12 +554,20 @@ def load_semi_ready_go_targets(
 def load_semi_ready_deeploc_targets(
     parquet_path: Path,
     expected_ids: list[str] | None = None,
-) -> tuple[list[str], np.ndarray]:
-    """Load `(ids, y)` for DeepLoc and optionally assert 1-to-1 ID sequence identity."""
+) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Load `(ids, y_cwa, y_owa, y_soft)` for DeepLoc (where proteins not listed in DeepLoc
+    have all-NaN rows in `y_owa`/`y_soft` and 0.0 in `y_cwa`).
+    """
     df = pl.read_parquet(parquet_path)
     ids = df["id"].to_list()
     if expected_ids is not None and ids != expected_ids:
         raise AssertionError(f"Protein sequence mismatch in {parquet_path}!")
+    if "y_owa" in df.columns:
+        y_cwa = np.ascontiguousarray(df["y_cwa"].to_numpy(), dtype=np.float32)
+        y_owa = np.ascontiguousarray(df["y_owa"].to_numpy(), dtype=np.float32)
+        y_soft = np.ascontiguousarray(df["y_soft"].to_numpy(), dtype=np.float32)
+        return ids, y_cwa, y_owa, y_soft
     y = np.ascontiguousarray(df["y"].to_numpy(), dtype=np.float32)
-    return ids, y
+    return ids, np.nan_to_num(y, nan=0.0), y, y
 

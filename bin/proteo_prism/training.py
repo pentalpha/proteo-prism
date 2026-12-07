@@ -557,6 +557,22 @@ class LiveLossProgressCallback(Callback):
         self.stop()
         self._snapshot_and_flush(force=True)
 
+    def __getstate__(self):
+        # Exclude non-pickleable threading primitives when `joblib.dump(model)` serializes `model.callbacks`
+        state = self.__dict__.copy()
+        state["_lock"] = None
+        state["_stop_event"] = None
+        state["_worker"] = None
+        return state
+
+    def __setstate__(self, state):
+        import threading
+
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._worker = None
+
 
 def train_fold_gbdt(
     train_x: np.ndarray,

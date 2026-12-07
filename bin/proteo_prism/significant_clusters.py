@@ -204,20 +204,34 @@ def select_significant_clusters_for_ontology(
 def select_significant_clusters(
     clusters_json: dict,
     n_select: int | dict[str, int] = 1,
+    rep_perc: float | None = None,
     ontologies: list[str] | None = None,
     fixed_by_ontology: dict[str, list[str]] | None = None,
 ) -> dict[str, OntologyClusterSelection]:
-    """Run representative cluster selection across all requested GO ontologies."""
+    """
+    Run representative cluster selection across all requested GO ontologies.
+    If `rep_perc` is provided (e.g. `0.08` for 8%, `0.005` for 0.5%), selects
+    `max(1, ceil(n_clusters * rep_perc))` representative clusters per ontology.
+    """
+    import math
+
+    if rep_perc is not None and not (0.0 < rep_perc <= 1.0):
+        raise ValueError(f"rep_perc must be in (0, 1], got {rep_perc}")
+
     ont_payloads = clusters_json["ontologies"]
     ont_list = ontologies or [o for o in ["mf", "bp", "cc"] if o in ont_payloads]
     results: dict[str, OntologyClusterSelection] = {}
 
     for ont in ont_list:
-        k = n_select[ont] if isinstance(n_select, dict) else int(n_select)
+        ont_clusters = ont_payloads[ont]["clusters"]
+        if rep_perc is not None:
+            k = max(1, min(len(ont_clusters), int(math.ceil(len(ont_clusters) * rep_perc))))
+        else:
+            k = n_select[ont] if isinstance(n_select, dict) else int(n_select)
         fixed = (fixed_by_ontology or {}).get(ont)
         results[ont] = select_significant_clusters_for_ontology(
             ontology=ont,
-            clusters=ont_payloads[ont]["clusters"],
+            clusters=ont_clusters,
             n_select=k,
             fixed_cluster_ids=fixed,
         )
