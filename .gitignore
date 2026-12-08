@@ -1,7 +1,9 @@
 knowledgebase/projects*
 knowledgebase/project_guidelines.md
-outputs/*
-data/*
+outputs
+data/go*
+data/*.parquet
+data/pddb2
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
