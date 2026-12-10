@@ -26,6 +26,33 @@ DEFAULT_RNS_MIN_PERC = {
 }
 
 
+def resolve_ref_config_path(data_dir: Path, filename: str) -> Path:
+    """
+    Resolve a PDDB 2 reference config file (`best_gbdt_params.csv`, `best_poolings.json`,
+    `soft_labeling_best_values.csv`) under `<data_dir>/refs/` first, falling back to
+    `<data_dir>/pddb2/` for backward compatibility.
+    """
+    data_dir = Path(data_dir)
+    refs_cand = data_dir / "refs" / filename
+    if refs_cand.exists():
+        return refs_cand
+    pddb2_cand = data_dir / "pddb2" / filename
+    if pddb2_cand.exists():
+        return pddb2_cand
+    return refs_cand
+
+
+def _resolve_existing_config_file(path: Path) -> Path:
+    path = Path(path)
+    if path.exists():
+        return path
+    if path.parent.name == "pddb2":
+        alt = path.parent.parent / "refs" / path.name
+        if alt.exists():
+            return alt
+    return path
+
+
 def _parse_locale_float(val: str | float | int) -> float:
     if isinstance(val, (float, int)):
         return float(val)
@@ -37,6 +64,7 @@ def load_best_gbdt_params(
     model_name: str = "facebook/esm2_t30_150M_UR50D",
 ) -> dict[str, dict]:
     """Load per-task GBDT hyperparameters for `model_name` from `best_gbdt_params.csv`."""
+    csv_path = _resolve_existing_config_file(csv_path)
     params_by_task: dict[str, dict] = {}
     with open(csv_path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -64,6 +92,7 @@ def load_soft_labeling_configs(
     rns_min_perc_map: dict[str, float] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Load best soft-label weights per GO ontology from `soft_labeling_best_values.csv`."""
+    csv_path = _resolve_existing_config_file(csv_path)
     rns_map = {**DEFAULT_RNS_MIN_PERC, **(rns_min_perc_map or {})}
     soft_by_ont: dict[str, dict[str, float]] = {}
 
@@ -94,6 +123,7 @@ def load_soft_labeling_configs(
 
 def load_best_poolings(json_path: Path) -> dict[str, list[str]]:
     """Load task-specific pooling column lists from `best_poolings.json`."""
+    json_path = _resolve_existing_config_file(json_path)
     raw = json.loads(json_path.read_text(encoding="utf-8"))
     return {k.upper(): [str(p) for p in v] for k, v in raw.items()}
 

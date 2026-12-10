@@ -258,15 +258,16 @@ def run_gpu_vs_onnx_parity_test(
             if gm.obo_path is None:
                 gm.obo_path = resolved_obo
 
-    # 2. Fetch embeddings for the requested protein list directly from Hugging Face Hub
+    # 2. Fetch embeddings for the requested protein list (local `data/pddb2` first, HF fallback)
     print(
-        f"\n=== Querying Hugging Face PDDB 2 Embeddings by ID "
+        f"\n=== Loading PDDB 2 Embeddings by ID "
         f"({len(protein_ids)} requested IDs, poolings={required_poolings}) ==="
     )
     emb_batch = fetch_pddb2_embeddings_by_id(
         protein_ids=protein_ids,
         poolings=required_poolings,
         plm_tag=plm_tag,
+        pddb2_dir=resolved_data_dir / "pddb2",
         repo_id=hf_repo_id,
         hf_token=hf_token,
         backend=hf_backend,
@@ -545,9 +546,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--hf-backend",
-        choices=["auto", "polars_hf", "pyarrow_hffs", "datasets"],
+        choices=["auto", "local_pddb2", "polars_hf", "pyarrow_hffs", "datasets"],
         default="auto",
-        help="Backend used for programmatic ID-filtered Hugging Face Parquet querying",
+        help="Backend used for ID-filtered PDDB 2 Parquet querying ('auto' uses local data/pddb2/*.parquet first)",
     )
     parser.add_argument(
         "--strict-ids",

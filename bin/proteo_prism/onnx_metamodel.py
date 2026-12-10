@@ -322,16 +322,25 @@ def load_pyboost_joblib_cpu_safe(joblib_path: Path) -> Any:
             ) from second_exc
 
 
-def _pb_to_onnx_fallback(
+def _build_pyboost_onnx_model_proto(
     model: Any,
-    output: str,
+    *,
     fltr: Sequence[int] | np.ndarray | None = None,
     post_transform: str = "NONE",
-) -> None:
+    n_features: int | None = None,
+    onnx_metadata_props: dict[str, str] | None = None,
+) -> Any:
     """
-    Exact standalone replica of `py_boost.utils.onnx_wrapper.pb_to_onnx` (`ai.onnx.ml`
-    `TreeEnsembleRegressor`, opset 3 + ONNX opset 16), used ONLY when `py_boost` is not
-    installed on a CPU-only conversion machine.
+    Fast, Protobuf-5+/ONNX-1.17+ compatible converter from a Py-Boost `GradientBoosting`
+    ensemble to an `onnx.ModelProto` (`ai.onnx.ml.TreeEnsembleRegressor`, opset 3 + ONNX
+    opset 16).
+
+    Fixes an upstream `py_boost.utils.onnx_wrapper.pb_to_onnx` incompatibility with
+    modern `onnx` / UPB `protobuf` where passing Python `bool` values inside
+    `nodes_missing_value_tracks_true` raises:
+        `TypeError: Field onnx.AttributeProto.ints: Expected an int, got a boolean.`
+    Also eliminates redundant per-tree `np.setdiff1d`/`np.searchsorted` allocations and
+    double protobuf serialization.
     """
     import onnx
     from onnx import TensorProto, helper
@@ -340,12 +349,13 @@ def _pb_to_onnx_fallback(
     if hasattr(model, "to_cpu"):
         model.to_cpu()
 
-    base_score = np.asarray(model.base_score)
-    nout = int(base_score.shape[0])
-    if fltr is None:
-        fltr_arr = np.arange(nout)
+    base_score = np.asarray(model.base_score, dtype=np.float64)
+    total_out = int(base_score.shape[0])
+    use_all_outputs = fltr is None
+    if use_all_outputs:
+        fltr_arr = np.arange(total_out, dtype=np.int64)
     else:
-        fltr_raw = np.asarray(fltr)
+        fltr_raw = np.asarray(fltr, dtype=np.int64)
         fltr_arr = np.sort(fltr_raw)
         if (fltr_arr != fltr_raw).any():
             warnings.warn(
@@ -353,74 +363,112 @@ def _pb_to_onnx_fallback(
             )
 
     nout = int(len(fltr_arr))
-    parsed_ensemble: dict[str, Any] = {
-        "base_values": base_score[fltr_arr].tolist(),
-        "n_targets": nout,
-        "aggregate_function": "SUM",
-        "post_transform": post_transform,
-    }
-    nodes_attr = [
-        "nodes_treeids",
-        "nodes_nodeids",
-        "nodes_modes",
-        "nodes_falsenodeids",
-        "nodes_truenodeids",
-        "nodes_featureids",
-        "nodes_values",
-        "nodes_missing_value_tracks_true",
-    ]
-    leaves_attr = [
-        "target_ids",
-        "target_nodeids",
-        "target_treeids",
-        "target_weights",
-    ]
-    for key in nodes_attr + leaves_attr:
-        parsed_ensemble[key] = []
+    nodes_treeids: list[int] = []
+    nodes_nodeids: list[int] = []
+    nodes_modes: list[str] = []
+    nodes_falsenodeids: list[int] = []
+    nodes_truenodeids: list[int] = []
+    nodes_featureids: list[int] = []
+    nodes_values: list[float] = []
+    nodes_missing_value_tracks_true: list[int] = []
+
+    target_ids: list[int] = []
+    target_nodeids: list[int] = []
+    target_treeids: list[int] = []
+    target_weights: list[float] = []
+
+    nt_app = nodes_treeids.append
+    nn_app = nodes_nodeids.append
+    nm_app = nodes_modes.append
+    nf_app = nodes_falsenodeids.append
+    ntr_app = nodes_truenodeids.append
+    nfeat_app = nodes_featureids.append
+    nval_app = nodes_values.append
+    nmis_app = nodes_missing_value_tracks_true.append
+
+    tid_app = target_ids.append
+    tnid_app = target_nodeids.append
+    ttid_app = target_treeids.append
+    tw_app = target_weights.append
 
     k = 0
     for tree in model.models:
-        g = 0
-        for offset in tree.test_format_offsets:
+        tf_list = np.asarray(tree.test_format).tolist()
+        vals_list = np.asarray(tree.values).tolist()
+        grp_idx = np.asarray(tree.group_index)
+        offsets_list = np.asarray(tree.test_format_offsets).tolist()
+
+        for g, offset in enumerate(offsets_list):
             offset_i = int(offset) * 4
-            outputs = np.setdiff1d(fltr_arr, np.nonzero(tree.group_index != g)[0])
+            if use_all_outputs:
+                grp_cols = np.flatnonzero(grp_idx == g).tolist()
+                out_pairs = [(int(c), int(c)) for c in grp_cols]
+            else:
+                outputs = np.setdiff1d(fltr_arr, np.nonzero(grp_idx != g)[0])
+                mapped = np.searchsorted(fltr_arr, outputs)
+                out_pairs = [(int(j), int(o)) for j, o in zip(outputs.tolist(), mapped.tolist())]
+
             nodes: list[tuple[int, int]] = [(0, 0)]
             n = 0
-            while len(nodes) > 0:
+            while nodes:
                 new_nodes: list[tuple[int, int]] = []
                 for old, new in nodes:
-                    parsed_ensemble["nodes_treeids"].append(k)
-                    parsed_ensemble["nodes_nodeids"].append(new)
+                    nt_app(k)
+                    nn_app(new)
                     if old >= 0:
-                        i = old * 4
-                        f, s, l, r = tree.test_format[offset_i + i : offset_i + i + 4]
-                        f_i, l_i, r_i = int(f), int(l), int(r)
-                        parsed_ensemble["nodes_modes"].append("BRANCH_LEQ")
-                        nan_left = bool(f_i < 0)
-                        f_i = abs(f_i) - 1
-                        parsed_ensemble["nodes_truenodeids"].append(n + 1)
-                        parsed_ensemble["nodes_falsenodeids"].append(n + 2)
-                        parsed_ensemble["nodes_missing_value_tracks_true"].append(nan_left)
-                        parsed_ensemble["nodes_featureids"].append(f_i)
-                        parsed_ensemble["nodes_values"].append(float(s))
-                        new_nodes.extend([(l_i, n + 1), (r_i, n + 2)])
+                        i = offset_i + old * 4
+                        f_raw = tf_list[i]
+                        s_raw = tf_list[i + 1]
+                        l_raw = tf_list[i + 2]
+                        r_raw = tf_list[i + 3]
+                        f_i = int(f_raw)
+                        l_i = int(l_raw)
+                        r_i = int(r_raw)
+                        nm_app("BRANCH_LEQ")
+                        # Strict integer 1/0 required by Protobuf 5+ AttributeProto.ints
+                        nmis_app(1 if f_i < 0 else 0)
+                        nfeat_app((-f_i if f_i < 0 else f_i) - 1)
+                        ntr_app(n + 1)
+                        nf_app(n + 2)
+                        nval_app(float(s_raw))
+                        new_nodes.append((l_i, n + 1))
+                        new_nodes.append((r_i, n + 2))
                         n += 2
                     else:
-                        leaf = abs(old) - 1
-                        parsed_ensemble["nodes_modes"].append("LEAF")
-                        parsed_ensemble["nodes_truenodeids"].append(-1)
-                        parsed_ensemble["nodes_falsenodeids"].append(-1)
-                        parsed_ensemble["nodes_missing_value_tracks_true"].append(False)
-                        parsed_ensemble["nodes_featureids"].append(-1)
-                        parsed_ensemble["nodes_values"].append(0.0)
-                        for j, o in zip(outputs, np.searchsorted(fltr_arr, outputs)):
-                            parsed_ensemble["target_ids"].append(int(o))
-                            parsed_ensemble["target_nodeids"].append(new)
-                            parsed_ensemble["target_treeids"].append(k)
-                            parsed_ensemble["target_weights"].append(float(tree.values[leaf, j]))
+                        leaf = (-old) - 1
+                        leaf_row = vals_list[leaf]
+                        nm_app("LEAF")
+                        ntr_app(-1)
+                        nf_app(-1)
+                        nmis_app(0)
+                        nfeat_app(-1)
+                        nval_app(0.0)
+                        for j_col, o_col in out_pairs:
+                            tid_app(o_col)
+                            tnid_app(new)
+                            ttid_app(k)
+                            tw_app(float(leaf_row[j_col]))
                 nodes = new_nodes
             k += 1
-            g += 1
+
+    parsed_ensemble: dict[str, Any] = {
+        "base_values": [float(x) for x in base_score[fltr_arr].tolist()],
+        "n_targets": nout,
+        "aggregate_function": "SUM",
+        "post_transform": str(post_transform),
+        "nodes_treeids": nodes_treeids,
+        "nodes_nodeids": nodes_nodeids,
+        "nodes_modes": nodes_modes,
+        "nodes_falsenodeids": nodes_falsenodeids,
+        "nodes_truenodeids": nodes_truenodeids,
+        "nodes_featureids": nodes_featureids,
+        "nodes_values": nodes_values,
+        "nodes_missing_value_tracks_true": nodes_missing_value_tracks_true,
+        "target_ids": target_ids,
+        "target_nodeids": target_nodeids,
+        "target_treeids": target_treeids,
+        "target_weights": target_weights,
+    }
 
     node_proto = helper.make_node(
         op_type="TreeEnsembleRegressor",
@@ -429,11 +477,12 @@ def _pb_to_onnx_fallback(
         domain="ai.onnx.ml",
     )
     node_proto.attribute.extend(
-        [helper.make_attribute(attr_name, parsed_ensemble[attr_name]) for attr_name in parsed_ensemble]
+        [helper.make_attribute(attr_name, attr_val) for attr_name, attr_val in parsed_ensemble.items()]
     )
 
-    x_ft = helper.make_tensor_value_info("X", TensorProto.FLOAT, [None, None])
-    y_out = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [None, nout])
+    in_shape: list[Any] = ["batch_size", int(n_features)] if (n_features is not None and n_features > 0) else ["batch_size", None]
+    x_ft = helper.make_tensor_value_info("X", TensorProto.FLOAT, in_shape)
+    y_out = helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["batch_size", nout])
     graph_def = helper.make_graph([node_proto], "py-boost-ensemble", [x_ft], [y_out])
     model_def = helper.make_model(
         graph_def,
@@ -443,7 +492,29 @@ def _pb_to_onnx_fallback(
             onnx.helper.make_opsetid("", 16),
         ],
     )
+
+    if onnx_metadata_props:
+        for prop_k, prop_v in onnx_metadata_props.items():
+            entry = model_def.metadata_props.add()
+            entry.key = str(prop_k)
+            entry.value = str(prop_v)
+
     check_model(model_def)
+    return model_def
+
+
+def _pb_to_onnx_fallback(
+    model: Any,
+    output: str,
+    fltr: Sequence[int] | np.ndarray | None = None,
+    post_transform: str = "NONE",
+) -> None:
+    """Write a Py-Boost ensemble to `output` in ONNX `TreeEnsembleRegressor` format."""
+    model_def = _build_pyboost_onnx_model_proto(
+        model,
+        fltr=fltr,
+        post_transform=post_transform,
+    )
     with open(output, "wb") as f:
         f.write(model_def.SerializeToString())
 
@@ -513,57 +584,28 @@ def export_pyboost_split_to_onnx(
     onnx_metadata_props: dict[str, str] | None = None,
 ) -> tuple[str, int, str]:
     """
-    Convert a single loaded Py-Boost `GradientBoosting` fold model to `.onnx` via
-    `pb_to_onnx`, tighten the input `'X'` feature dimension to `[None, n_features]`,
-    attach self-describing `metadata_props` inside the `.onnx` protobuf, validate with
+    Convert a single loaded Py-Boost `GradientBoosting` fold model to `.onnx`
+    (`ai.onnx.ml.TreeEnsembleRegressor`), set the input `'X'` feature dimension to
+    `[batch_size, n_features]`, attach self-describing `metadata_props`, validate with
     `onnx.checker.check_model`, and write atomically.
 
     Returns `(exporter_used, size_bytes, sha256_hex)`.
     """
-    import onnx
-    from onnx.checker import check_model
-
     output_onnx_path = Path(output_onnx_path)
     output_onnx_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_onnx_path.with_name(f".{output_onnx_path.name}.{os.getpid()}.tmp")
+    exporter_name = "proteo_prism.onnx_metamodel._build_pyboost_onnx_model_proto"
 
-    pb_to_onnx_fn, exporter_name = _resolve_pb_to_onnx_fn()
     try:
-        pb_to_onnx_fn(model, str(tmp_path), fltr=None, post_transform=post_transform)
-
-        # Enrich the ONNX graph with explicit feature width [None, n_features] and metadata_props
-        model_proto = onnx.load(str(tmp_path))
-        if n_features is not None and n_features > 0 and len(model_proto.graph.input) >= 1:
-            x_input = model_proto.graph.input[0]
-            dims = x_input.type.tensor_type.shape.dim
-            if len(dims) == 2:
-                dims[0].ClearField("dim_value")
-                dims[0].dim_param = "batch_size"
-                dims[1].ClearField("dim_param")
-                dims[1].dim_value = int(n_features)
-        if len(model_proto.graph.output) >= 1:
-            y_output = model_proto.graph.output[0]
-            out_dims = y_output.type.tensor_type.shape.dim
-            if len(out_dims) == 2 and not out_dims[0].HasField("dim_value"):
-                out_dims[0].dim_param = "batch_size"
-
-        if onnx_metadata_props:
-            existing_keys = {entry.key for entry in model_proto.metadata_props}
-            for k, v in onnx_metadata_props.items():
-                if k in existing_keys:
-                    for entry in model_proto.metadata_props:
-                        if entry.key == k:
-                            entry.value = str(v)
-                            break
-                else:
-                    entry = model_proto.metadata_props.add()
-                    entry.key = str(k)
-                    entry.value = str(v)
-
-        check_model(model_proto)
+        model_proto = _build_pyboost_onnx_model_proto(
+            model,
+            fltr=None,
+            post_transform=post_transform,
+            n_features=n_features,
+            onnx_metadata_props=onnx_metadata_props,
+        )
         with open(tmp_path, "wb") as f:
             f.write(model_proto.SerializeToString())
-
         os.replace(tmp_path, output_onnx_path)
     finally:
         if tmp_path.exists():
@@ -1050,8 +1092,16 @@ def convert_cluster_to_onnx(
         poolings = [str(p) for p in stats_cfg_entry["poolings"]]
     elif any_job_cfg.get("poolings"):
         poolings = [str(p) for p in any_job_cfg["poolings"]]
-    elif data_dir is not None and (Path(data_dir) / "pddb2" / "best_poolings.json").exists():
-        bp_raw = _load_json_if_exists(Path(data_dir) / "pddb2" / "best_poolings.json") or {}
+    elif data_dir is not None and (
+        (Path(data_dir) / "refs" / "best_poolings.json").exists()
+        or (Path(data_dir) / "pddb2" / "best_poolings.json").exists()
+    ):
+        bp_file = (
+            Path(data_dir) / "refs" / "best_poolings.json"
+            if (Path(data_dir) / "refs" / "best_poolings.json").exists()
+            else Path(data_dir) / "pddb2" / "best_poolings.json"
+        )
+        bp_raw = _load_json_if_exists(bp_file) or {}
         if task_name in bp_raw:
             poolings = [str(p) for p in bp_raw[task_name]]
 

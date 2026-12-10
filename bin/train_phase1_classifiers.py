@@ -49,7 +49,11 @@ from cluster_go_terms import run_clustering
 from proteo_prism.gene_ontology import create_ontology_dictionaries_full
 from proteo_prism.go_data import DEFAULT_EVIDENCE_COLS
 from proteo_prism.optimization_utils import evaluate_predictions_filtered
-from proteo_prism.phase1_data import load_best_gbdt_params, load_best_poolings
+from proteo_prism.phase1_data import (
+    load_best_gbdt_params,
+    load_best_poolings,
+    resolve_ref_config_path,
+)
 from proteo_prism.prepared_datasets import (
     ALL_POOLINGS,
     load_semi_ready_deeploc_targets,
@@ -333,8 +337,12 @@ def run_phase1_experiment(
     nan_to_info_ratio: float = 0.05,
     plot_interval_sec: float = 60.0,
     save_models: bool = True,
+    export_onnx: bool = False,
+    remove_joblib_after_onnx: bool = False,
     seed: int = 1337,
 ) -> tuple[Path, Path]:
+    if export_onnx and not save_models:
+        save_models = True
     tasks_list = [t.upper() for t in (tasks or ["MF", "BP"])]
     t_start = time.time()
     started_dt = datetime.now()
@@ -377,6 +385,10 @@ def run_phase1_experiment(
             f"(0.0 on DeepLoc train; 100% rows kept on leave-out val & time-split test)"
         )
         print(f"  Live plot refresh: every {plot_interval_sec:.0f}s (background daemon thread)")
+        print(
+            f"  Post-train ONNX  : {'ENABLED' if export_onnx else 'disabled (default)'}"
+            + (" (remove .joblib after verify)" if (export_onnx and remove_joblib_after_onnx) else "")
+        )
 
         # 0. Ensure required PDDB 2 data + embeddings exist
         env = os.environ.copy()
@@ -410,9 +422,11 @@ def run_phase1_experiment(
 
         # 2. Load PDDB 2 GBDT params and ontology-dependent pooling recipes
         gbdt_params_by_task = load_best_gbdt_params(
-            pddb2_dir / "best_gbdt_params.csv", model_name=plm_model
+            resolve_ref_config_path(data_dir, "best_gbdt_params.csv"), model_name=plm_model
         )
-        poolings_by_task = load_best_poolings(pddb2_dir / "best_poolings.json")
+        poolings_by_task = load_best_poolings(
+            resolve_ref_config_path(data_dir, "best_poolings.json")
+        )
 
         # 3. Select representative clusters via `rep_perc` (or `significant_k`)
         sig_payload: dict = {"ontologies": {}}
@@ -815,6 +829,13 @@ def run_phase1_experiment(
                 if ont in sig_payload.get("ontologies", {})
             },
             "configs_used": configs_used,
+            "onnx_export": {
+                "enabled": bool(export_onnx),
+                "output_dir": None,
+                "n_clusters_converted": 0,
+                "total_onnx_files": 0,
+                "joblib_removed": False,
+            },
             "statistics": {
                 "primary_validation_metric": "macro_average_oof_val",
                 "macro_average_oof_val": _compute_macro_across_tasks(
@@ -827,6 +848,40 @@ def run_phase1_experiment(
 
         stats_json_path = exp_dir / "stats.json"
         _atomic_write_json(stats_json_path, stats_payload)
+
+        if export_onnx:
+            from proteo_prism.onnx_metamodel import convert_experiment_to_onnx
+
+            print("\n=== Post-Training Canonical ONNX Export (all clusters trained) ===")
+            onnx_out_dir, onnx_manifest = convert_experiment_to_onnx(
+                experiment_dir=exp_dir,
+                output_dir=exp_dir / "onnx_models",
+                data_dir=data_dir,
+                obo_path=obo_path,
+                verify=True,
+                overwrite=True,
+            )
+            joblib_deleted = False
+            if remove_joblib_after_onnx and models_dir.is_dir():
+                for jb in models_dir.glob("*/fold_*.joblib"):
+                    jb.unlink(missing_ok=True)
+                joblib_deleted = True
+                print(f"Removed intermediate .joblib files under {models_dir} after ONNX verification.")
+
+            stats_payload["onnx_export"] = {
+                "enabled": True,
+                "output_dir": str(onnx_out_dir.relative_to(PROJECT_ROOT))
+                if onnx_out_dir.is_relative_to(PROJECT_ROOT)
+                else str(onnx_out_dir),
+                "n_clusters_converted": int(onnx_manifest["n_clusters"]),
+                "total_onnx_files": int(onnx_manifest["total_onnx_files"]),
+                "total_onnx_size_bytes": int(onnx_manifest["total_onnx_size_bytes"]),
+                "joblib_removed": joblib_deleted,
+            }
+            stats_payload["finished_at"] = datetime.now().isoformat(timespec="seconds")
+            stats_payload["total_runtime_sec"] = round(time.time() - t_start, 2)
+            _atomic_write_json(stats_json_path, stats_payload)
+
         print(f"\nSaved mandatory stats.json -> {stats_json_path}")
 
         plot_experiment_metrics_summary(
@@ -975,6 +1030,21 @@ def parse_args() -> argparse.Namespace:
         help="Skip saving serialized Py-Boost fold models to disk",
     )
     parser.add_argument(
+        "--export-onnx",
+        action="store_true",
+        default=False,
+        help=(
+            "Convert all trained cluster ensembles to canonical CPU ONNX meta-models "
+            "(`<exp_dir>/onnx_models/<cluster_id>/`) after all clusters finish training (disabled by default)"
+        ),
+    )
+    parser.add_argument(
+        "--remove-joblib-after-onnx",
+        action="store_true",
+        default=False,
+        help="When `--export-onnx` is enabled, delete intermediate `fold_*.joblib` files after ONNX parity verification",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=1337,
@@ -1007,5 +1077,7 @@ if __name__ == "__main__":
         nan_to_info_ratio=args.nan_to_info_ratio,
         plot_interval_sec=args.plot_interval_sec,
         save_models=not args.no_save_models,
+        export_onnx=args.export_onnx,
+        remove_joblib_after_onnx=args.remove_joblib_after_onnx,
         seed=args.seed,
     )

@@ -198,8 +198,16 @@ class PyBoostGPUClusterMetaModel:
             self.poolings = [str(p) for p in stats_cfg["poolings"]]
         elif any_job_cfg.get("poolings"):
             self.poolings = [str(p) for p in any_job_cfg["poolings"]]
-        elif self.data_dir is not None and (self.data_dir / "pddb2" / "best_poolings.json").exists():
-            bp_map = _load_json_opt(self.data_dir / "pddb2" / "best_poolings.json") or {}
+        elif self.data_dir is not None and (
+            (self.data_dir / "refs" / "best_poolings.json").exists()
+            or (self.data_dir / "pddb2" / "best_poolings.json").exists()
+        ):
+            bp_file = (
+                self.data_dir / "refs" / "best_poolings.json"
+                if (self.data_dir / "refs" / "best_poolings.json").exists()
+                else self.data_dir / "pddb2" / "best_poolings.json"
+            )
+            bp_map = _load_json_opt(bp_file) or {}
             self.poolings = [str(p) for p in bp_map.get(self.task, [])]
         else:
             self.poolings = []

@@ -31,7 +31,11 @@ from proteo_prism.gene_ontology import (
     create_ontology_dictionaries_full,
 )
 from proteo_prism.manipulate_y import find_conditional_zeros
-from proteo_prism.phase1_data import load_go_ia_dict, load_soft_labeling_configs
+from proteo_prism.phase1_data import (
+    load_go_ia_dict,
+    load_soft_labeling_configs,
+    resolve_ref_config_path,
+)
 
 ALL_POOLINGS = ["mean", "parti", "std", "max"]
 
@@ -317,7 +321,9 @@ def prepare_target_parquets(
     n_splits = int(manifest["n_splits"])
 
     clusters_json = json.loads((clustering_dir / "clusters.json").read_text(encoding="utf-8"))
-    soft_cfgs = load_soft_labeling_configs(pddb2_dir / "soft_labeling_best_values.csv")
+    soft_cfgs = load_soft_labeling_configs(
+        resolve_ref_config_path(data_dir, "soft_labeling_best_values.csv")
+    )
     go_ia_dict = load_go_ia_dict(data_dir / "go_ia.tsv")
 
     out_base = prepared_targets_root / split_dir.name / clustering_dir.name

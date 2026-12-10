@@ -12,9 +12,15 @@ MAX_CLUSTER_SIZE="${5:-30}"
 REP_PERC="${6:-0.08}"
 SPLITS_MODE="${7:-first_last}"
 EXPERIMENT_TYPE="${8:-phase1_mf_bp_20_30}"
+EXPORT_ONNX="${9:-0}"
 
 export HF_HOME="${PROJECT_DIR}/data/.hf_cache"
 export PYTHONUNBUFFERED=1
+
+EXTRA_ARGS=()
+if [[ "${EXPORT_ONNX}" == "1" || "${EXPORT_ONNX,,}" == "true" ]]; then
+    EXTRA_ARGS+=(--export-onnx)
+fi
 
 "${PYTHON}" -u "${PROJECT_DIR}/bin/train_phase1_classifiers.py" \
     --test-perc "${TEST_PERC}" \
@@ -27,4 +33,6 @@ export PYTHONUNBUFFERED=1
     --splits-mode "${SPLITS_MODE}" \
     --nan-to-info-ratio 0.05 \
     --plot-interval-sec 60 \
-    --experiment-type "${EXPERIMENT_TYPE}"
+    --experiment-type "${EXPERIMENT_TYPE}" \
+    "${EXTRA_ARGS[@]}" \
+    "${@:10}"

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 import time
 from typing import Any
 
@@ -95,6 +96,48 @@ def _normalize_requested_ids(protein_ids: Sequence[str]) -> list[str]:
     if not ordered:
         raise ValueError("`protein_ids` must contain at least one non-empty UniProt accession.")
     return ordered
+
+
+def _resolve_default_pddb2_dir(pddb2_dir: Path | str | None = None) -> Path | None:
+    if pddb2_dir is not None:
+        cand = Path(pddb2_dir).resolve()
+        return cand if cand.is_dir() else None
+    default_cand = Path(__file__).resolve().parents[2] / "data" / "pddb2"
+    return default_cand if default_cand.is_dir() else None
+
+
+def _has_local_pddb2_parquets(pddb2_dir: Path | None, plm_tag: str, poolings: Sequence[str]) -> bool:
+    if pddb2_dir is None:
+        return False
+    return all((pddb2_dir / f"{plm_tag}.{col}.parquet").is_file() for col in poolings)
+
+
+def _query_via_local_pddb2(
+    pddb2_dir: Path,
+    plm_tag: str,
+    unique_ids: list[str],
+    poolings: list[str],
+) -> Any:
+    """
+    Tier 0 (instant local fast-path): Scan local `<pddb2_dir>/<plm_tag>.<pooling>.parquet`
+    files with `id IN unique_ids` predicate pushdown — zero network requests.
+    """
+    import polars as pl
+
+    lf = None
+    for col in poolings:
+        pq_path = pddb2_dir / f"{plm_tag}.{col}.parquet"
+        if not pq_path.is_file():
+            raise FileNotFoundError(f"Local embedding Parquet not found: {pq_path}")
+        cur = (
+            pl.scan_parquet(pq_path)
+            .select(["id", col])
+            .filter(pl.col("id").is_in(unique_ids))
+        )
+        lf = cur if lf is None else lf.join(cur, on="id", how="inner")
+
+    assert lf is not None
+    return lf.drop_nulls(subset=poolings).collect()
 
 
 def _list_hf_dataset_parquet_files(repo_id: str, hf_token: str | None = None) -> list[str]:
@@ -232,23 +275,25 @@ def fetch_pddb2_embeddings_by_id(
     poolings: Sequence[str],
     *,
     plm_tag: str = DEFAULT_PLM_TAG,
+    pddb2_dir: Path | str | None = None,
     repo_id: str | None = None,
     hf_token: str | None = None,
     backend: str = "auto",
     strict: bool = False,
 ) -> HFEmbeddingBatch:
     """
-    Programmatically query Hugging Face PDDB 2 embeddings filtered by `protein_ids`
-    and projected onto `poolings`, returning aligned `float32` arrays in the exact
-    order of `protein_ids`.
+    Query PDDB 2 embeddings filtered by `protein_ids` and projected onto `poolings`,
+    reading local `data/pddb2/<plm_tag>.<pooling>.parquet` files first when available
+    (zero network I/O) and falling back to Hugging Face Hub otherwise.
 
     Args:
         protein_ids: Sequence of UniProtKB accessions (e.g. `['P04637', 'P00533']`).
         poolings: Pooling columns to retrieve (e.g. `['parti', 'std', 'max']`).
         plm_tag: Embedding prefix tag (default `'esm2_150'`).
+        pddb2_dir: Optional explicit local `data/pddb2` directory path.
         repo_id: Optional explicit Hugging Face dataset repo override.
         hf_token: Optional Hugging Face token (also respects `HF_TOKEN` env var).
-        backend: `'auto'`, `'polars_hf'`, `'pyarrow_hffs'`, or `'datasets'`.
+        backend: `'auto'`, `'local_pddb2'`, `'polars_hf'`, `'pyarrow_hffs'`, or `'datasets'`.
         strict: If `True`, raise `KeyError` when any requested ID is absent from PDDB 2.
     """
     import polars as pl
@@ -258,15 +303,39 @@ def fetch_pddb2_embeddings_by_id(
     if not pool_cols:
         raise ValueError("`poolings` must contain at least one pooling column name.")
 
+    resolved_pddb2 = _resolve_default_pddb2_dir(pddb2_dir)
     resolved_repo = resolve_hf_embedding_repo(plm_tag=plm_tag, explicit_repo_id=repo_id)
     t0 = time.time()
 
     attempts: list[tuple[str, Any]] = []
     if backend == "auto":
+        if _has_local_pddb2_parquets(resolved_pddb2, plm_tag, pool_cols):
+            assert resolved_pddb2 is not None
+            attempts.append(
+                (
+                    "local_pddb2",
+                    lambda _r, uids, pcols, hf_token=None: _query_via_local_pddb2(
+                        resolved_pddb2, plm_tag, uids, pcols
+                    ),
+                )
+            )
+        attempts.extend(
+            [
+                ("polars_hf", _query_via_polars_hf),
+                ("pyarrow_hffs", _query_via_pyarrow_hffs),
+                ("datasets", _query_via_hf_datasets),
+            ]
+        )
+    elif backend == "local_pddb2":
+        if resolved_pddb2 is None:
+            raise FileNotFoundError("Local `data/pddb2` directory was not found.")
         attempts = [
-            ("polars_hf", _query_via_polars_hf),
-            ("pyarrow_hffs", _query_via_pyarrow_hffs),
-            ("datasets", _query_via_hf_datasets),
+            (
+                "local_pddb2",
+                lambda _r, uids, pcols, hf_token=None: _query_via_local_pddb2(
+                    resolved_pddb2, plm_tag, uids, pcols
+                ),
+            )
         ]
     elif backend == "polars_hf":
         attempts = [("polars_hf", _query_via_polars_hf)]
@@ -276,7 +345,7 @@ def fetch_pddb2_embeddings_by_id(
         attempts = [("datasets", _query_via_hf_datasets)]
     else:
         raise ValueError(
-            f"Unknown HF query backend {backend!r}. Expected 'auto', 'polars_hf', 'pyarrow_hffs', or 'datasets'."
+            f"Unknown query backend {backend!r}. Expected 'auto', 'local_pddb2', 'polars_hf', 'pyarrow_hffs', or 'datasets'."
         )
 
     df: pl.DataFrame | None = None
@@ -330,6 +399,11 @@ def fetch_pddb2_embeddings_by_id(
             mat = np.stack(s.to_list()).astype(np.float32, copy=False)
         poolings_map[col] = np.ascontiguousarray(mat, dtype=np.float32)
 
+    resolved_source = (
+        str(resolved_pddb2)
+        if backend_used == "local_pddb2" and resolved_pddb2 is not None
+        else resolved_repo
+    )
     elapsed = round(time.time() - t0, 3)
     return HFEmbeddingBatch(
         requested_ids=ordered_ids,
@@ -337,7 +411,7 @@ def fetch_pddb2_embeddings_by_id(
         missing_ids=missing_ids,
         poolings=pool_cols,
         poolings_map=poolings_map,
-        repo_id=resolved_repo,
+        repo_id=resolved_source,
         backend_used=backend_used,
         elapsed_sec=elapsed,
     )
@@ -347,17 +421,25 @@ def sample_pddb2_protein_ids_from_hf(
     n_proteins: int = 16,
     *,
     plm_tag: str = DEFAULT_PLM_TAG,
+    pddb2_dir: Path | str | None = None,
     repo_id: str | None = None,
     hf_token: str | None = None,
 ) -> list[str]:
     """
-    Fetch `n_proteins` valid UniProt IDs directly from the `id` column of the first
-    Parquet shard on Hugging Face (reading only the lightweight string `id` column).
+    Fetch `n_proteins` valid UniProt IDs from local `data/pddb2/<plm_tag>.*.parquet`
+    when available, otherwise from the first Parquet shard on Hugging Face.
     """
     import polars as pl
 
     if n_proteins <= 0:
         raise ValueError("`n_proteins` must be a positive integer.")
+    resolved_pddb2 = _resolve_default_pddb2_dir(pddb2_dir)
+    if resolved_pddb2 is not None:
+        for col in ("parti", "mean", "std", "max"):
+            local_pq = resolved_pddb2 / f"{plm_tag}.{col}.parquet"
+            if local_pq.is_file():
+                df = pl.scan_parquet(local_pq).select(["id"]).head(n_proteins).collect()
+                return [str(x) for x in df["id"].to_list()]
     resolved_repo = resolve_hf_embedding_repo(plm_tag=plm_tag, explicit_repo_id=repo_id)
     rel_files = _list_hf_dataset_parquet_files(resolved_repo, hf_token=hf_token)
     first_uri = f"hf://datasets/{resolved_repo}/{rel_files[0]}"

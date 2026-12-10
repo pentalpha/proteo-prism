@@ -4,6 +4,8 @@ outputs
 data/go*
 data/*.parquet
 data/pddb2
+data/.hf_cache
+external_tools/InformationAccretion
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
