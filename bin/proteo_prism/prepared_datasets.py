@@ -37,7 +37,13 @@ from proteo_prism.phase1_data import (
     resolve_ref_config_path,
 )
 
-ALL_POOLINGS = ["mean", "parti", "std", "max"]
+PLM_POOLINGS = ["mean", "parti", "std", "max"]
+AUX_AUTOENCODED_FILES: dict[str, str] = {
+    "interpro": "emb.interpro_autoencoded.parquet",
+    "taxid": "emb.taxid_autoencoded.parquet",
+}
+DEFAULT_EXTRA_FEATURES = ["interpro", "taxid"]
+ALL_POOLINGS = [*PLM_POOLINGS, *DEFAULT_EXTRA_FEATURES]
 
 
 def prepare_feature_parquets(
@@ -56,8 +62,19 @@ def prepare_feature_parquets(
     out_dir = split_dir / "prepared_features" / plm_tag
     manifest_path = out_dir / "manifest.json"
     if manifest_path.exists() and not overwrite:
-        print(f"[skip] Semi-ready feature parquets already exist at {out_dir}")
-        return out_dir
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            existing_cols = set(existing_manifest.get("poolings", []))
+        except Exception:
+            existing_cols = set()
+        missing_cols = [c for c in poolings if c not in existing_cols]
+        if not missing_cols:
+            print(f"[skip] Semi-ready feature parquets already exist at {out_dir}")
+            return out_dir
+        print(
+            f"[rebuild] Existing semi-ready feature parquets at {out_dir} are missing "
+            f"{missing_cols}; regenerating all splits with {poolings} ..."
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -73,20 +90,55 @@ def prepare_feature_parquets(
 
     n_splits = int(splits_df.filter(pl.col("partition") == "train")["split_id"].max()) + 1
 
-    # Join all requested pooling parquets lazily on `id`, keeping only complete non-null rows
+    # Join all requested PLM pooling & auxiliary autoencoded parquets lazily on `id`
     lf = splits_df.lazy()
+    plm_cols_used: list[str] = []
+    aux_cols_used: list[tuple[str, int]] = []
     for col in poolings:
-        emb_path = pddb2_dir / f"{plm_tag}.{col}.parquet"
-        if not emb_path.exists():
-            raise FileNotFoundError(
-                f"Missing embedding parquet {emb_path}. Run `bin/download_data.py --with-embeddings` first."
+        if col in AUX_AUTOENCODED_FILES:
+            aux_filename = AUX_AUTOENCODED_FILES[col]
+            emb_path = pddb2_dir / aux_filename
+            if not emb_path.exists() and (pddb2_dir.parent / aux_filename).exists():
+                emb_path = pddb2_dir.parent / aux_filename
+            if not emb_path.exists():
+                raise FileNotFoundError(
+                    f"Missing autoencoded feature parquet {emb_path}. Run `bin/download_data.py` first."
+                )
+            head_df = pl.scan_parquet(emb_path).head(1).collect()
+            raw_col = col if col in head_df.columns else [c for c in head_df.columns if c != "id"][0]
+            aux_dim = len(head_df[raw_col][0])
+            aux_lf = (
+                pl.scan_parquet(emb_path)
+                .select(["id", pl.col(raw_col).alias(col)])
+                .unique(subset=["id"], keep="first")
             )
-        emb_lf = pl.scan_parquet(emb_path).select(["id", col])
-        lf = lf.join(emb_lf, on="id", how="inner")
+            lf = lf.join(aux_lf, on="id", how="left")
+            aux_cols_used.append((col, int(aux_dim)))
+        else:
+            emb_path = pddb2_dir / f"{plm_tag}.{col}.parquet"
+            if not emb_path.exists():
+                raise FileNotFoundError(
+                    f"Missing embedding parquet {emb_path}. Run `bin/download_data.py --with-embeddings` first."
+                )
+            emb_lf = pl.scan_parquet(emb_path).select(["id", col])
+            lf = lf.join(emb_lf, on="id", how="inner")
+            plm_cols_used.append(col)
 
-    lf = lf.drop_nulls(subset=poolings)
-    print(f"Collecting aligned multi-pooling table ({poolings}) for split {split_dir.name} ...")
+    if plm_cols_used:
+        lf = lf.drop_nulls(subset=plm_cols_used)
+    print(f"Collecting aligned multi-feature table ({poolings}) for split {split_dir.name} ...")
     full_df = lf.collect().unique(subset=["id"], keep="first").sort("id")
+
+    # Fill any hypothetical missing auxiliary row with float32 NaN vector (handled natively by Py-Boost)
+    for aux_col, aux_dim in aux_cols_used:
+        if full_df[aux_col].null_count() > 0:
+            nan_vec = [float("nan")] * aux_dim
+            full_df = full_df.with_columns(
+                pl.when(pl.col(aux_col).is_null())
+                .then(pl.lit(nan_vec, dtype=pl.List(pl.Float32)).list.to_array(aux_dim))
+                .otherwise(pl.col(aux_col).cast(pl.Array(pl.Float32, aux_dim)))
+                .alias(aux_col)
+            )
 
     # Ensure fixed-width Array(Float32, D) dtype on every pooling column
     cast_exprs = []

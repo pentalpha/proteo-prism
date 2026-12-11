@@ -168,14 +168,20 @@ def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
     """Render side-by-side comparison of Main OOF Validation vs. Chronological Test metrics."""
     tasks_stats = stats_dict["statistics"]["tasks"]
     task_names = list(tasks_stats.keys())
+    n_groups = len(task_names)
+    multi_cluster_mode = n_groups > 5
     active_splits = stats_dict.get("active_splits", [])
     n_act = len(active_splits) if active_splits else stats_dict["n_samples"]["n_splits"]
 
+    fig_w = max(14.5, min(20.0, 10.5 + 0.52 * n_groups)) if multi_cluster_mode else 14.5
     fig, (ax_overall, ax_detail) = plt.subplots(
-        1, 2, figsize=(14.5, 5.6), gridspec_kw={"width_ratios": [1.0, 1.35]}
+        1,
+        2,
+        figsize=(fig_w, 5.8),
+        gridspec_kw={"width_ratios": [1.18 if multi_cluster_mode else 1.0, 1.25]},
     )
 
-    x = np.arange(len(task_names))
+    x = np.arange(n_groups)
     w = 0.25
     oof_scores = [
         100.0 * (tasks_stats[t]["oof_validation_combined"]["Overall Score"] or 0.0)
@@ -206,7 +212,7 @@ def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
         fold_means,
         w,
         yerr=fold_stds,
-        capsize=3,
+        capsize=2.5 if multi_cluster_mode else 3,
         color="#4a7c9b",
         label=f"Split Mean ± Std ({n_act} splits)",
     )
@@ -218,27 +224,63 @@ def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
         label=f"Time-Split Test Ensemble ({n_act} models)",
     )
 
-    for bars in (b1, b2, b3):
-        for bar in bars:
+    if not multi_cluster_mode:
+        for bars in (b1, b2, b3):
+            for bar in bars:
+                h = bar.get_height()
+                ax_overall.text(
+                    bar.get_x() + bar.get_width() / 2.0,
+                    h + 1.2,
+                    f"{h:.1f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=7.8,
+                    fontweight="bold",
+                )
+    else:
+        # Annotate only OOF and Test bars concisely when many clusters are shown
+        for bar in b1:
             h = bar.get_height()
             ax_overall.text(
                 bar.get_x() + bar.get_width() / 2.0,
-                h + 1.2,
-                f"{h:.1f}",
+                h + 1.0,
+                f"{h:.0f}",
                 ha="center",
                 va="bottom",
-                fontsize=7.8,
+                fontsize=7.0,
                 fontweight="bold",
+                color="#1b6b61",
+            )
+        for bar in b3:
+            h = bar.get_height()
+            ax_overall.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                h + 1.0,
+                f"{h:.0f}",
+                ha="center",
+                va="bottom",
+                fontsize=7.0,
+                fontweight="bold",
+                color="#9e2f2a",
             )
 
     ax_overall.set_xticks(x)
-    ax_overall.set_xticklabels(
-        [f"{t}\n({tasks_stats[t]['cluster_id']})" for t in task_names],
-        fontsize=9.2,
-        fontweight="bold",
-    )
+    if multi_cluster_mode:
+        ax_overall.set_xticklabels(
+            [tasks_stats[t]["cluster_id"] for t in task_names],
+            rotation=32,
+            ha="right",
+            fontsize=8.6,
+            fontweight="bold",
+        )
+    else:
+        ax_overall.set_xticklabels(
+            [f"{t}\n({tasks_stats[t]['cluster_id']})" for t in task_names],
+            fontsize=9.2,
+            fontweight="bold",
+        )
     ax_overall.set_ylabel("Overall Score (%)", fontsize=10.5, fontweight="bold")
-    ax_overall.set_ylim(0, 106)
+    ax_overall.set_ylim(0, 108)
     ax_overall.set_title(
         "A. Main OOF Validation vs. Chronological Time-Split Test",
         fontsize=11,
@@ -247,31 +289,58 @@ def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
     ax_overall.grid(True, axis="y", linestyle="--", alpha=0.35)
     ax_overall.spines["top"].set_visible(False)
     ax_overall.spines["right"].set_visible(False)
-    ax_overall.legend(loc="lower right", fontsize=8.2, framealpha=0.92)
+    ax_overall.legend(loc="lower right", fontsize=8.1, framealpha=0.92)
 
-    # Panel B: 6 individual OOF Validation metrics per trained group (main validation stats)
+    # Panel B: 6 individual OOF Validation metrics (aggregated by ontology when >5 clusters)
     indiv_metrics = ["OWA MCC", "OWA AUPRC", "OWA Fmax", "CWA MCC", "CWA AUPRC", "CWA Fmax"]
-    palette = ["#1d4e89", "#2a9d8f", "#68b684", "#e9c46a", "#f4a261", "#e76f51"]
+    palette = ["#1d4e89", "#2a9d8f", "#e76f51", "#e9c46a", "#68b684", "#f4a261"]
     m_x = np.arange(len(indiv_metrics))
-    bar_w = 0.8 / max(1, len(task_names))
 
-    for t_idx, t_name in enumerate(task_names):
-        t_m = tasks_stats[t_name]["oof_validation_combined"]
-        vals = [100.0 * (t_m.get(m_name) or 0.0) for m_name in indiv_metrics]
-        offset = (t_idx - (len(task_names) - 1) / 2.0) * bar_w
-        ax_detail.bar(
-            m_x + offset,
-            vals,
-            bar_w * 0.94,
-            label=f"{t_name} ({tasks_stats[t_name]['cluster_id']})",
-            color=palette[t_idx % len(palette)],
-            alpha=0.9,
-        )
+    if multi_cluster_mode:
+        ont_groups: dict[str, list[dict]] = {}
+        for t_name in task_names:
+            b_ont = tasks_stats[t_name].get("base_ontology", t_name.split(":")[0])
+            ont_groups.setdefault(b_ont, []).append(tasks_stats[t_name]["oof_validation_combined"])
+        series_keys = list(ont_groups.keys())
+        bar_w = 0.78 / max(1, len(series_keys))
+        for s_idx, b_ont in enumerate(series_keys):
+            m_list = ont_groups[b_ont]
+            means = []
+            stds = []
+            for m_name in indiv_metrics:
+                arr = [100.0 * float(d[m_name]) for d in m_list if d.get(m_name) is not None]
+                means.append(float(np.mean(arr)) if arr else 0.0)
+                stds.append(float(np.std(arr)) if len(arr) > 1 else 0.0)
+            offset = (s_idx - (len(series_keys) - 1) / 2.0) * bar_w
+            ax_detail.bar(
+                m_x + offset,
+                means,
+                bar_w * 0.92,
+                yerr=stds if len(m_list) > 1 else None,
+                capsize=2.5,
+                label=f"{b_ont} ({len(m_list)} clusters mean±std)",
+                color=palette[s_idx % len(palette)],
+                alpha=0.92,
+            )
+    else:
+        bar_w = 0.8 / max(1, len(task_names))
+        for t_idx, t_name in enumerate(task_names):
+            t_m = tasks_stats[t_name]["oof_validation_combined"]
+            vals = [100.0 * (t_m.get(m_name) or 0.0) for m_name in indiv_metrics]
+            offset = (t_idx - (len(task_names) - 1) / 2.0) * bar_w
+            ax_detail.bar(
+                m_x + offset,
+                vals,
+                bar_w * 0.94,
+                label=f"{t_name} ({tasks_stats[t_name]['cluster_id']})",
+                color=palette[t_idx % len(palette)],
+                alpha=0.9,
+            )
 
     ax_detail.set_xticks(m_x)
     ax_detail.set_xticklabels(indiv_metrics, rotation=20, ha="right", fontsize=9.2, fontweight="bold")
     ax_detail.set_ylabel("OOF Validation Score (%)", fontsize=10.5, fontweight="bold")
-    ax_detail.set_ylim(0, 105)
+    ax_detail.set_ylim(0, 108)
     ax_detail.set_title(
         "B. Main Out-of-Fold (OOF) Validation Breakdown Across All 6 Metrics",
         fontsize=11,
@@ -280,7 +349,7 @@ def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
     ax_detail.grid(True, axis="y", linestyle="--", alpha=0.35)
     ax_detail.spines["top"].set_visible(False)
     ax_detail.spines["right"].set_visible(False)
-    ax_detail.legend(loc="lower right", fontsize=8.4, ncol=min(2, len(task_names)), framealpha=0.92)
+    ax_detail.legend(loc="lower right", fontsize=8.4, framealpha=0.92)
 
     fig.suptitle(
         f"Proteo-Prism Experiment Summary — {stats_dict['experiment_name']}",

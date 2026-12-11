@@ -106,10 +106,26 @@ def _resolve_default_pddb2_dir(pddb2_dir: Path | str | None = None) -> Path | No
     return default_cand if default_cand.is_dir() else None
 
 
+AUX_LOCAL_FEATURE_FILES: dict[str, tuple[str, str]] = {
+    "interpro": ("emb.interpro_autoencoded.parquet", "emb"),
+    "taxid": ("emb.taxid_autoencoded.parquet", "emb"),
+}
+
+
+def _resolve_local_feature_parquet(pddb2_dir: Path, plm_tag: str, col: str) -> tuple[Path, str]:
+    if col in AUX_LOCAL_FEATURE_FILES:
+        fname, raw_col = AUX_LOCAL_FEATURE_FILES[col]
+        cand = pddb2_dir / fname
+        if not cand.is_file() and (pddb2_dir.parent / fname).is_file():
+            cand = pddb2_dir.parent / fname
+        return cand, raw_col
+    return pddb2_dir / f"{plm_tag}.{col}.parquet", col
+
+
 def _has_local_pddb2_parquets(pddb2_dir: Path | None, plm_tag: str, poolings: Sequence[str]) -> bool:
     if pddb2_dir is None:
         return False
-    return all((pddb2_dir / f"{plm_tag}.{col}.parquet").is_file() for col in poolings)
+    return all(_resolve_local_feature_parquet(pddb2_dir, plm_tag, col)[0].is_file() for col in poolings)
 
 
 def _query_via_local_pddb2(
@@ -120,18 +136,19 @@ def _query_via_local_pddb2(
 ) -> Any:
     """
     Tier 0 (instant local fast-path): Scan local `<pddb2_dir>/<plm_tag>.<pooling>.parquet`
-    files with `id IN unique_ids` predicate pushdown — zero network requests.
+    and `emb.{interpro,taxid}_autoencoded.parquet` files with `id IN unique_ids` predicate
+    pushdown — zero network requests.
     """
     import polars as pl
 
     lf = None
     for col in poolings:
-        pq_path = pddb2_dir / f"{plm_tag}.{col}.parquet"
+        pq_path, raw_col = _resolve_local_feature_parquet(pddb2_dir, plm_tag, col)
         if not pq_path.is_file():
             raise FileNotFoundError(f"Local embedding Parquet not found: {pq_path}")
         cur = (
             pl.scan_parquet(pq_path)
-            .select(["id", col])
+            .select(["id", pl.col(raw_col).alias(col)])
             .filter(pl.col("id").is_in(unique_ids))
         )
         lf = cur if lf is None else lf.join(cur, on="id", how="inner")

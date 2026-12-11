@@ -132,9 +132,23 @@ def evaluate_predictions_filtered(
     excluded_labels = [lbl for lbl, keep in zip(labels, valid_col_mask.tolist()) if not keep]
 
     if n_valid == 0:
-        raise ValueError(
-            f"Zero target columns met min_positives={min_positives} (max column positives={int(np.max(pos_counts)) if n_total else 0})."
-        )
+        max_pos = int(np.max(pos_counts)) if n_total else 0
+        return {
+            "OWA MCC": None,
+            "OWA AUPRC": None,
+            "OWA Fmax": None,
+            "CWA MCC": None,
+            "CWA AUPRC": None,
+            "CWA Fmax": None,
+            "OWA Score": None,
+            "CWA Score": None,
+            "Overall Score": None,
+            "n_total_columns": n_total,
+            "n_evaluated_columns": 0,
+            "n_excluded_columns": n_total,
+            "excluded_columns": excluded_labels,
+            "warning": f"Zero target columns met min_positives={min_positives} (max column positives={max_pos}).",
+        }
 
     raw_stats = run_statistics(
         y_pred_eval[:, valid_col_mask],

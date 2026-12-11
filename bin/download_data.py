@@ -15,6 +15,11 @@ HF_ANNOTATION_DATASETS = {
 }
 
 GO_OBO_URL = "https://release.geneontology.org/2026-03-25/ontology/go-basic.obo"
+PDDB2_RELEASE2_BASE_URL = "https://ucrania.imd.ufrn.br/~pitagoras/protein_dimension_db/release_2"
+PDDB2_AUTOENCODED_FILES = {
+    "emb.interpro_autoencoded.parquet": f"{PDDB2_RELEASE2_BASE_URL}/emb.interpro_autoencoded.parquet",
+    "emb.taxid_autoencoded.parquet": f"{PDDB2_RELEASE2_BASE_URL}/emb.taxid_autoencoded.parquet",
+}
 
 
 def download_annotations(overwrite: bool = False) -> None:
@@ -29,6 +34,47 @@ def download_annotations(overwrite: bool = False) -> None:
         df: pl.DataFrame = ds.to_polars()
         df.write_parquet(out_path)
         print(f"  Saved {df.shape[0]:,} rows x {df.shape[1]} cols")
+
+
+def download_autoencoded_features(overwrite: bool = False) -> dict[str, Path]:
+    """Download PDDB 2 InterPro and Taxallnomy autoencoded feature Parquets into `data/pddb2/`."""
+    import os
+
+    PDDB2_DIR.mkdir(parents=True, exist_ok=True)
+    out_paths: dict[str, Path] = {}
+    for filename, url in PDDB2_AUTOENCODED_FILES.items():
+        out_path = PDDB2_DIR / filename
+        out_paths[filename] = out_path
+        if out_path.exists() and not overwrite:
+            df_head = pl.scan_parquet(out_path).head(1).collect()
+            n_rows = pl.scan_parquet(out_path).select(pl.len()).collect().item()
+            emb_col = [c for c in df_head.columns if c != "id"][0]
+            width = len(df_head[emb_col][0])
+            print(
+                f"[skip] {out_path} already exists "
+                f"({n_rows:,} rows, col='{emb_col}', dtype={df_head.schema[emb_col]}, width={width})"
+            )
+            continue
+        tmp_path = out_path.with_suffix(".parquet.tmp")
+        print(f"Downloading {url} -> {out_path}")
+        with requests.get(url, stream=True, timeout=180) as resp:
+            resp.raise_for_status()
+            with open(tmp_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+        os.replace(tmp_path, out_path)
+        df_head = pl.scan_parquet(out_path).head(1).collect()
+        n_rows = pl.scan_parquet(out_path).select(pl.len()).collect().item()
+        null_rows = pl.scan_parquet(out_path).select(pl.all().null_count()).collect()
+        emb_col = [c for c in df_head.columns if c != "id"][0]
+        width = len(df_head[emb_col][0])
+        print(
+            f"  Saved {out_path.name}: {n_rows:,} rows, col='{emb_col}', "
+            f"dtype={df_head.schema[emb_col]}, width={width}, nulls={int(null_rows[emb_col][0])} "
+            f"({out_path.stat().st_size / (1024 * 1024):.2f} MB)"
+        )
+    return out_paths
 
 
 def download_go_obo(overwrite: bool = False) -> Path:
@@ -123,5 +169,6 @@ if __name__ == "__main__":
     else:
         download_annotations(overwrite=args.overwrite)
         download_go_obo(overwrite=args.overwrite)
+        download_autoencoded_features(overwrite=args.overwrite)
         if args.with_embeddings:
             download_esm2_150_embeddings(overwrite=args.overwrite)

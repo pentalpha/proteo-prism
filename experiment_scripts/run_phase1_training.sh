@@ -11,8 +11,9 @@ MIN_CLUSTER_SIZE="${4:-20}"
 MAX_CLUSTER_SIZE="${5:-30}"
 REP_PERC="${6:-0.08}"
 SPLITS_MODE="${7:-first_last}"
-EXPERIMENT_TYPE="${8:-phase1_mf_bp_20_30}"
+EXPERIMENT_TYPE="${8:-phase1_mf_bp_20_30_interpro_taxid}"
 EXPORT_ONNX="${9:-0}"
+read -r -a TASKS_ARR <<< "${TASKS:-MF BP}"
 
 export HF_HOME="${PROJECT_DIR}/data/.hf_cache"
 export PYTHONUNBUFFERED=1
@@ -28,7 +29,7 @@ fi
     --min-proteins "${MIN_PROTEINS}" \
     --min-cluster-size "${MIN_CLUSTER_SIZE}" \
     --max-cluster-size "${MAX_CLUSTER_SIZE}" \
-    --tasks MF BP \
+    --tasks "${TASKS_ARR[@]}" \
     --rep-perc "${REP_PERC}" \
     --splits-mode "${SPLITS_MODE}" \
     --nan-to-info-ratio 0.05 \

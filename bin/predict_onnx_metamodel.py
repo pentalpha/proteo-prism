@@ -82,12 +82,23 @@ def _load_poolings_from_pddb2_dir(
             if ln.strip()
         ]
 
+    aux_files = {
+        "interpro": ("emb.interpro_autoencoded.parquet", "emb"),
+        "taxid": ("emb.taxid_autoencoded.parquet", "emb"),
+    }
     lf = None
     for col in required_poolings:
-        pq_path = pddb2_dir / f"{plm_tag}.{col}.parquet"
+        if col in aux_files:
+            fname, raw_col = aux_files[col]
+            pq_path = pddb2_dir / fname
+            if not pq_path.exists() and (pddb2_dir.parent / fname).exists():
+                pq_path = pddb2_dir.parent / fname
+        else:
+            pq_path = pddb2_dir / f"{plm_tag}.{col}.parquet"
+            raw_col = col
         if not pq_path.exists():
             raise FileNotFoundError(f"Missing pooling Parquet: {pq_path}")
-        cur = pl.scan_parquet(pq_path).select(["id", col])
+        cur = pl.scan_parquet(pq_path).select(["id", pl.col(raw_col).alias(col)])
         if wanted_ids is not None:
             cur = cur.filter(pl.col("id").is_in(wanted_ids))
         lf = cur if lf is None else lf.join(cur, on="id", how="inner")

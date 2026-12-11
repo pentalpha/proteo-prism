@@ -509,11 +509,77 @@ class OverallProgressTracker:
         fig.savefig(tmp_png, dpi=160)
         tmp_png.replace(self.plot_path)
 
+    @staticmethod
+    def _ascii_bar(pct: float, width: int = 32) -> str:
+        clamped = max(0.0, min(100.0, float(pct)))
+        filled = int(round((clamped / 100.0) * width))
+        return "[" + ("#" * filled) + ("-" * (width - filled)) + f"] {clamped:5.1f}%"
+
+    def _format_text_report(self, snap: dict) -> str:
+        ov = snap["overall"]
+        ct = snap["current_task"]
+        ov_fin = ov["estimated_completion_at"].replace("T", " ") if ov["estimated_completion_at"] else "estimating..."
+        lines = [
+            f"Experiment       : {snap['experiment_name']}",
+            f"Updated At       : {snap['updated_at'].replace('T', ' ')}",
+            f"Active Splits    : {snap['active_splits']}",
+            f"Last Event       : {snap['last_event']}",
+            "",
+            "=== OVERALL PROGRESS ===",
+            f"Progress         : {self._ascii_bar(ov['progress_pct'])}",
+            f"Categories       : {ov['effective_categories_trained']:g} / {ov['n_categories_planned']} "
+            f"(full clusters done: {ov['n_categories_fully_completed']} categories)",
+            f"Models Trained   : {ov['n_models_done']} / {ov['n_models_planned']}",
+            f"Elapsed Time     : {ov['elapsed_human']}",
+            f"Total ETA        : {ov['eta_remaining_human']} (est. finish: {ov_fin})",
+            "",
+            "=== CURRENT TASK ===",
+        ]
+        if ct is not None:
+            ct_fin = ct["estimated_completion_at"].replace("T", " ") if ct["estimated_completion_at"] else "estimating..."
+            lines.extend(
+                [
+                    f"Task             : {ct['task']}",
+                    f"Task Progress    : {self._ascii_bar(ct['progress_pct'])}",
+                    f"Task Categories  : {ct['effective_categories_trained']:g} / {ct['n_categories_planned']}",
+                    f"Task Models      : {ct['n_models_done']} / {ct['n_models_planned']}",
+                    f"Task ETA         : {ct['eta_remaining_human']} (est. finish: {ct_fin})",
+                ]
+            )
+        else:
+            lines.append("Status           : ALL SCHEDULED TASKS COMPLETED")
+
+        lines.extend(["", "=== PER-TASK BREAKDOWN ==="])
+        for t_name, st in snap["tasks"].items():
+            t_pct = (
+                100.0 * st["cat_split_units_done"] / st["cat_split_units_planned"]
+                if st["cat_split_units_planned"] > 0
+                else 100.0
+            )
+            oof_note = (
+                f" | Latest OOF={100 * st['latest_oof_overall']:.2f}%"
+                if st["latest_oof_overall"] is not None
+                else ""
+            )
+            lines.append(
+                f"  {t_name:<8} {self._ascii_bar(t_pct, width=20)}  "
+                f"{st['effective_categories_trained']:g}/{st['n_categories_planned']} cats | "
+                f"{st['n_models_done']}/{st['n_models_planned']} models | "
+                f"{st['elapsed_fit_sec']:.0f}s fit{oof_note}"
+            )
+        return "\n".join(lines) + "\n"
+
     def save(self) -> dict:
         snap = self._build_snapshot()
         self.json_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_json = self.json_path.with_suffix(".tmp.json")
         tmp_json.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp_json.replace(self.json_path)
+
+        txt_path = self.json_path.with_suffix(".txt")
+        tmp_txt = self.json_path.with_suffix(".tmp.txt")
+        tmp_txt.write_text(self._format_text_report(snap), encoding="utf-8")
+        tmp_txt.replace(txt_path)
+
         self._render_plot(snap)
         return snap

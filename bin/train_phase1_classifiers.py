@@ -56,6 +56,7 @@ from proteo_prism.phase1_data import (
 )
 from proteo_prism.prepared_datasets import (
     ALL_POOLINGS,
+    DEFAULT_EXTRA_FEATURES,
     load_semi_ready_deeploc_targets,
     load_semi_ready_features,
     load_semi_ready_go_targets,
@@ -332,7 +333,8 @@ def run_phase1_experiment(
     explicit_active_splits: list[int] | None = None,
     plm_tag: str = "esm2_150",
     plm_model: str = "facebook/esm2_t30_150M_UR50D",
-    experiment_type: str = "phase1_mf_bp_20_30",
+    extra_features: list[str] | None = None,
+    experiment_type: str = "phase1_mf_bp_20_30_interpro_taxid",
     min_eval_positives: int = 5,
     nan_to_info_ratio: float = 0.05,
     plot_interval_sec: float = 60.0,
@@ -344,6 +346,9 @@ def run_phase1_experiment(
     if export_onnx and not save_models:
         save_models = True
     tasks_list = [t.upper() for t in (tasks or ["MF", "BP"])]
+    extra_feats_list = (
+        list(DEFAULT_EXTRA_FEATURES) if extra_features is None else [str(f) for f in extra_features]
+    )
     t_start = time.time()
     started_dt = datetime.now()
     started_stamp = started_dt.strftime("%Y-%m-%d_%H-%M-%S")
@@ -368,6 +373,7 @@ def run_phase1_experiment(
         print(f"  Experiment dir   : {exp_dir}")
         print(f"  Real-time log    : {exp_dir / 'training.log'}")
         print(f"  Tasks requested  : {tasks_list}")
+        print(f"  Extra features   : {extra_feats_list} (concatenated at end of PLM poolings)")
         print(
             f"  Split params     : test_perc={test_perc:.2f}, n_splits={n_splits_param} "
             f"(splits_mode={splits_mode})"
@@ -449,11 +455,12 @@ def run_phase1_experiment(
                 )
 
         # 4. Ensure semi-ready feature & target Parquets exist for this split & clustering
+        required_semi_ready_cols = list(dict.fromkeys([*ALL_POOLINGS, *extra_feats_list]))
         features_dir = prepare_feature_parquets(
             split_dir=split_dir,
             pddb2_dir=pddb2_dir,
             plm_tag=plm_tag,
-            poolings=ALL_POOLINGS,
+            poolings=required_semi_ready_cols,
             overwrite=False,
         )
         go_targets_base = prepare_target_parquets(
@@ -537,7 +544,11 @@ def run_phase1_experiment(
             target_labels = list(meta["terms"])
             weights = np.array(meta["weights"], dtype=np.float64)
             soft_cfg = meta.get("soft_labeling")
-            task_poolings = poolings_by_task[base_ont]
+            base_poolings = list(poolings_by_task[base_ont])
+            task_poolings = [
+                *base_poolings,
+                *[f for f in extra_feats_list if f not in base_poolings],
+            ]
             gbdt_params = {
                 k: v for k, v in gbdt_params_by_task[base_ont].items() if not k.startswith("_")
             }
@@ -758,11 +769,15 @@ def run_phase1_experiment(
 
             oof_combined_metrics = incremental_val_log[group_key]["oof_validation_main"]
             cv_mean, cv_std = _aggregate_fold_metrics(cv_folds_records)
+            oof_ov = oof_combined_metrics.get("Overall Score")
+            test_ov = test_ensemble_metrics.get("Overall Score")
+            oof_str = f"{100.0 * oof_ov:.2f}%" if oof_ov is not None else "N/A"
+            test_str = f"{100.0 * test_ov:.2f}%" if test_ov is not None else "N/A"
             print(
                 f"  [{group_key} Summary] "
-                f"Main Val (OOF) Overall={100.0 * oof_combined_metrics['Overall Score']:.2f}% "
+                f"Main Val (OOF) Overall={oof_str} "
                 f"(eval {oof_combined_metrics['n_evaluated_columns']}/{oof_combined_metrics['n_total_columns']} cols) | "
-                f"Time-Split Test Ensemble Overall={100.0 * test_ensemble_metrics['Overall Score']:.2f}% "
+                f"Time-Split Test Ensemble Overall={test_str} "
                 f"(eval {test_ensemble_metrics['n_evaluated_columns']}/{test_ensemble_metrics['n_total_columns']} cols)"
             )
 
@@ -793,6 +808,7 @@ def run_phase1_experiment(
             "finished_at": finished_dt.isoformat(timespec="seconds"),
             "total_runtime_sec": total_runtime_sec,
             "plm_model": plm_model,
+            "extra_features": extra_feats_list,
             "tasks_trained": tasks_list,
             "clustering_name": clustering_dir.name,
             "clustering_params": {
@@ -964,6 +980,18 @@ def parse_args() -> argparse.Namespace:
         help="Tasks to train (Phase 1 default: MF and BP)",
     )
     parser.add_argument(
+        "--extra-features",
+        nargs="*",
+        default=DEFAULT_EXTRA_FEATURES,
+        help="Auxiliary autoencoded feature blocks concatenated after PLM poolings (default: interpro taxid)",
+    )
+    parser.add_argument(
+        "--no-extra-features",
+        action="store_true",
+        default=False,
+        help="Disable auxiliary autoencoded features (use PLM poolings only)",
+    )
+    parser.add_argument(
         "--rep-perc",
         type=float,
         default=0.08,
@@ -1003,7 +1031,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--experiment-type",
         type=str,
-        default="phase1_mf_bp_20_30",
+        default="phase1_mf_bp_20_30_interpro_taxid",
         help="Experiment suffix appended after yyyy-mm-dd_hh-mm-ss_",
     )
     parser.add_argument(
@@ -1072,6 +1100,7 @@ if __name__ == "__main__":
         explicit_active_splits=args.active_splits,
         plm_tag=args.plm_tag,
         plm_model=args.plm_model,
+        extra_features=[] if args.no_extra_features else args.extra_features,
         experiment_type=args.experiment_type,
         min_eval_positives=args.min_eval_positives,
         nan_to_info_ratio=args.nan_to_info_ratio,

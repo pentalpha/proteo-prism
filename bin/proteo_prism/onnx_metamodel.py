@@ -814,6 +814,16 @@ def _compute_pooling_slices(
         dims = [int(embed_dims_manifest[p]) for p in poolings]
         if sum(dims) != feature_dim:
             dims = []
+    known_aux_dims = {"interpro": 32, "taxid": 32}
+    if not dims:
+        unknown_pools = [p for p in poolings if p not in known_aux_dims]
+        known_sum = sum(known_aux_dims[p] for p in poolings if p in known_aux_dims)
+        rem_dim = feature_dim - known_sum
+        if unknown_pools and rem_dim > 0 and rem_dim % len(unknown_pools) == 0:
+            per_unknown = rem_dim // len(unknown_pools)
+            dims = [known_aux_dims.get(p, per_unknown) for p in poolings]
+        elif not unknown_pools and rem_dim == 0:
+            dims = [known_aux_dims[p] for p in poolings]
     if not dims and feature_dim % len(poolings) == 0:
         per_pool = feature_dim // len(poolings)
         dims = [per_pool] * len(poolings)
