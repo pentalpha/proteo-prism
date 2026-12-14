@@ -128,10 +128,16 @@ def prepare_feature_parquets(
             lf = lf.join(aux_lf, on="id", how="left")
             aux_cols_used.append((col, int(aux_dim)))
         else:
-            emb_path = pddb2_dir / f"{plm_tag}.{col}.parquet"
+            candidates = [
+                pddb2_dir / f"{plm_tag}.{col}.parquet",
+                pddb2_dir / f"emb.{plm_tag}_{col}.parquet",
+                pddb2_dir / f"emb.{plm_tag}.{col}.parquet",
+            ]
+            emb_path = next((p for p in candidates if p.exists()), candidates[0])
             if not emb_path.exists():
                 raise FileNotFoundError(
-                    f"Missing embedding parquet {emb_path}. Run `bin/download_data.py --with-embeddings` first."
+                    f"Missing embedding parquet {emb_path} (also checked emb.{plm_tag}_{col}.parquet). "
+                    f"Run `bin/download_data.py --with-embeddings` first."
                 )
             emb_lf = pl.scan_parquet(emb_path).select(["id", col])
             lf = lf.join(emb_lf, on="id", how="inner")

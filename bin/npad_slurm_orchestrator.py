@@ -1,0 +1,681 @@
+"""
+NPAD Slurm Orchestrator for Proteo-PRISM Phase 1 Training.
+
+Runs on the NPAD login node (recommended inside `tmux` or `screen`), modeled after
+`plm_benchmarking`'s `launch_npad.py` and adapted to Proteo-PRISM's multi-ontology
+parallel GPU workflow:
+
+1. Prepares (or auto-resumes) ONE shared experiment directory via
+   `train_phase1_classifiers.py --prepare-only` on the login node so all data,
+   `emb.physic_features.parquet`, splits, GO clusterings, semi-ready Parquets,
+   and `experiment_config.json` exist before any GPU compute job starts.
+2. Submits one independent Slurm job per unfinished ontology (`MF`, `BP`, `CC`,
+   `DEEPLOC`) on 16GB GPU nodes (`gpu-8-v100` by default), so up to 4 GPUs train
+   concurrently while safely sharing the same `<exp_dir>`.
+3. Polls `squeue` and inspects real on-disk cluster/split completion every
+   `--check-interval-sec` seconds:
+   - **Fast failure (`nvidia-smi` / CuPy broken V100 node):** applies exponential
+     cooldown (`--retry-cooldown-sec` up to `--max-cooldown-sec`) and optionally
+     passes `--exclude=<recent_bad_nodes>` (capped at `--max-excluded-nodes`) before
+     re-queueing that ontology so Slurm allocates a healthy node.
+   - **Wall-clock timeout (e.g. 10h limit):** immediately re-submits that ontology
+     pointing to the exact same `--experiment-dir` so training resumes from the
+     exact unfinished split/cluster.
+4. Once 100% of planned ontologies finish, invokes `--finalize-only` on the login
+   node to guarantee unified `stats.json`, figures, and automated Markdown report.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+BIN_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BIN_DIR.parent
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+from train_phase1_classifiers import (
+    is_cluster_completed_on_disk,
+    run_phase1_experiment,
+)
+
+DEFAULT_WORKER_TEMPLATE = (
+    PROJECT_ROOT / "experiment_scripts" / "npad" / "phase1_ontology_worker.slurm"
+)
+
+
+@dataclass
+class TaskProgress:
+    task: str
+    clusters_done: int
+    clusters_total: int
+    splits_done: int
+    splits_total: int
+
+    @property
+    def is_complete(self) -> bool:
+        return self.clusters_total > 0 and self.clusters_done >= self.clusters_total
+
+    @property
+    def pct(self) -> float:
+        if self.splits_total <= 0:
+            return 100.0
+        return 100.0 * self.splits_done / self.splits_total
+
+
+@dataclass
+class TaskSupervisorState:
+    task: str
+    job_name: str
+    last_job_id: str | None = None
+    last_submit_ts: float | None = None
+    last_seen_in_queue_ts: float | None = None
+    last_splits_done_at_submit: int = 0
+    fast_fail_streak: int = 0
+    total_submissions: int = 0
+    next_eligible_submit_ts: float = 0.0
+    halted_reason: str | None = None
+
+
+@dataclass
+class OrchestratorConfig:
+    worker_template: Path = DEFAULT_WORKER_TEMPLATE
+    partition: str = "gpu-8-v100"
+    gpus_per_node: int = 1
+    cpus_per_task: int = 10
+    mem: str = "42G"
+    time_limit: str = "10:00:00"
+    check_interval_sec: int = 60
+    fast_fail_threshold_sec: int = 120
+    retry_cooldown_sec: int = 120
+    max_cooldown_sec: int = 600
+    max_fast_fails_per_task: int = 15
+    exclude_bad_nodes: bool = True
+    max_excluded_nodes: int = 3
+    extra_exclude_nodes: list[str] = field(default_factory=list)
+    user: str = field(default_factory=lambda: os.environ.get("USER", "pdaasobrinho"))
+    data_dir: Path = PROJECT_ROOT / "data"
+    prepared_targets_root: Path = PROJECT_ROOT / "outputs" / "prepared_targets"
+    save_models: bool = True
+    export_onnx: bool = False
+    remove_joblib_after_onnx: bool = False
+    dry_run: bool = False
+
+
+def make_slurm_job_name(experiment_name: str, task: str) -> str:
+    """Build a short (<36 char), deterministic Slurm job name unique to `(experiment, task)`."""
+    digest = hashlib.sha1(experiment_name.encode("utf-8")).hexdigest()[:6]
+    # Extract compact date-time prefix if present (YYYY-MM-DD_HH-MM-SS -> YYMMDD_HHMM)
+    m = re.match(r"20(\d{2})-(\d{2})-(\d{2})_(\d{2})-(\d{2})", experiment_name)
+    stamp = f"{m.group(1)}{m.group(2)}{m.group(3)}_{m.group(4)}{m.group(5)}" if m else "exp"
+    return f"pprism_{stamp}_{digest}_{task.upper()}"
+
+
+def parse_squeue_output(stdout: str) -> dict[str, dict[str, str]]:
+    """
+    Parse `squeue -u <user> -h -o "%80j|%i|%t|%M|%R"` output into:
+    `{job_name: {"job_id": ..., "state": ..., "elapsed": ..., "reason_or_node": ...}}`.
+    """
+    active: dict[str, dict[str, str]] = {}
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 3:
+            continue
+        j_name = parts[0]
+        active[j_name] = {
+            "job_id": parts[1],
+            "state": parts[2],
+            "elapsed": parts[3] if len(parts) > 3 else "",
+            "reason_or_node": parts[4] if len(parts) > 4 else "",
+        }
+    return active
+
+
+def get_squeue_jobs(user: str) -> dict[str, dict[str, str]] | None:
+    """Query Slurm `squeue` for active/pending jobs of `user`. Returns `None` on transient error."""
+    try:
+        res = subprocess.run(
+            ["squeue", "-u", user, "-h", "-o", "%80j|%i|%t|%M|%R"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        return parse_squeue_output(res.stdout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        print(f"[squeue warning] Failed to query squeue: {exc}", flush=True)
+        return None
+
+
+def read_bad_nodes_records(exp_dir: Path) -> list[dict]:
+    """Read structured fast-fail GPU node records written by `phase1_ontology_worker.slurm`."""
+    jsonl_path = exp_dir / "bad_nodes.jsonl"
+    records: list[dict] = []
+    if not jsonl_path.is_file():
+        return records
+    for line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            if isinstance(rec, dict) and rec.get("node"):
+                records.append(rec)
+        except json.JSONDecodeError:
+            continue
+    return records
+
+
+def select_excluded_nodes(
+    exp_dir: Path,
+    max_excluded_nodes: int = 3,
+    extra_exclude_nodes: list[str] | None = None,
+) -> list[str]:
+    """
+    Return a bounded list of unique broken nodes to pass to `sbatch --exclude=...`,
+    keeping the most recently failed nodes up to `max_excluded_nodes` (so transient
+    glitches never starve an entire Slurm partition).
+    """
+    ordered_recent: list[str] = []
+    for rec in reversed(read_bad_nodes_records(exp_dir)):
+        node = str(rec.get("node", "")).strip()
+        if node and node not in ordered_recent:
+            ordered_recent.append(node)
+        if len(ordered_recent) >= max(0, int(max_excluded_nodes)):
+            break
+
+    combined: list[str] = []
+    for node in [*(extra_exclude_nodes or []), *ordered_recent]:
+        n = str(node).strip()
+        if n and n not in combined:
+            combined.append(n)
+    return combined
+
+
+def inspect_experiment_progress(
+    exp_dir: Path,
+    exp_cfg: dict,
+    save_models: bool = True,
+) -> dict[str, TaskProgress]:
+    """Inspect real on-disk cluster and split completion for every planned task."""
+    val_metrics_dir = exp_dir / "validation_metrics"
+    preds_dir = exp_dir / "predictions"
+    models_dir = exp_dir / "models"
+    runs_dir = exp_dir / "runs"
+
+    active_splits = [int(s) for s in exp_cfg["active_splits"]]
+    planned_by_task: dict[str, list[dict]] = exp_cfg["planned_clusters_by_task"]
+
+    progress: dict[str, TaskProgress] = {}
+    for task_key in exp_cfg["planned_tasks"]:
+        clusters = planned_by_task.get(task_key, [])
+        c_total = len(clusters)
+        s_total = c_total * len(active_splits)
+        c_done = 0
+        s_done = 0
+        for c_info in clusters:
+            cid = str(c_info["cluster_id"])
+            if is_cluster_completed_on_disk(
+                cluster_id=cid,
+                active_splits=active_splits,
+                val_metrics_dir=val_metrics_dir,
+                preds_dir=preds_dir,
+                models_dir=models_dir,
+                save_models=save_models,
+            ):
+                c_done += 1
+                s_done += len(active_splits)
+            else:
+                for fold_k in active_splits:
+                    if (runs_dir / cid / f"split_{fold_k}" / "split_summary.json").is_file():
+                        s_done += 1
+        progress[task_key] = TaskProgress(
+            task=task_key,
+            clusters_done=c_done,
+            clusters_total=c_total,
+            splits_done=s_done,
+            splits_total=s_total,
+        )
+    return progress
+
+
+def build_sbatch_command(
+    exp_dir: Path,
+    task: str,
+    job_name: str,
+    cfg: OrchestratorConfig,
+    exclude_nodes: list[str] | None = None,
+) -> list[str]:
+    """Build the exact `sbatch` command for one single-ontology Phase 1 GPU worker."""
+    cmd = [
+        "sbatch",
+        f"--job-name={job_name}",
+        f"--partition={cfg.partition}",
+        f"--gpus-per-node={cfg.gpus_per_node}",
+        f"--cpus-per-task={cfg.cpus_per_task}",
+        f"--mem={cfg.mem}",
+        f"--time={cfg.time_limit}",
+        "--output=logs/%x_%j.out",
+    ]
+    if exclude_nodes:
+        cmd.append(f"--exclude={','.join(exclude_nodes)}")
+
+    cmd.extend(
+        [
+            str(cfg.worker_template),
+            str(exp_dir),
+            task.upper(),
+            "--data-dir",
+            str(cfg.data_dir),
+            "--prepared-targets-root",
+            str(cfg.prepared_targets_root),
+        ]
+    )
+    if not cfg.save_models:
+        cmd.append("--no-save-models")
+    return cmd
+
+
+def submit_slurm_job(
+    cmd: list[str],
+    dry_run: bool = False,
+) -> tuple[bool, str | None, str]:
+    """Execute `sbatch` and parse the submitted Slurm Job ID (`Submitted batch job <ID>`)."""
+    if dry_run:
+        return True, "DRYRUN", f"[dry-run] {' '.join(cmd)}"
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(PROJECT_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        out = res.stdout.strip()
+        m = re.search(r"Submitted batch job\s+(\d+)", out)
+        job_id = m.group(1) if m else None
+        return True, job_id, out
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        err_msg = getattr(exc, "stderr", "") or str(exc)
+        return False, None, err_msg.strip()
+
+
+def evaluate_task_action(
+    state: TaskSupervisorState,
+    prog: TaskProgress,
+    active_job: dict[str, str] | None,
+    bad_node_job_ids: set[str],
+    now_ts: float,
+    cfg: OrchestratorConfig,
+) -> tuple[str, str]:
+    """
+    Decide the next supervisor action for one ontology task:
+    Returns `(action, status_label)` where `action` is one of:
+    `"done"`, `"active"`, `"cooldown"`, `"halted"`, `"submit"`.
+    """
+    if prog.is_complete:
+        state.fast_fail_streak = 0
+        state.halted_reason = None
+        return "done", "Concluído"
+
+    if active_job is not None:
+        state.last_seen_in_queue_ts = now_ts
+        if active_job.get("job_id"):
+            state.last_job_id = active_job["job_id"]
+        st = active_job.get("state", "?")
+        node_or_reason = active_job.get("reason_or_node", "")
+        elapsed = active_job.get("elapsed", "")
+        if st == "R":
+            return "active", f"Em Execução ({node_or_reason}, {elapsed})"
+        if st == "PD":
+            return "active", f"Na Fila ({node_or_reason})"
+        if st == "CG":
+            return "active", f"Finalizando ({node_or_reason})"
+        return "active", f"Status {st} ({node_or_reason})"
+
+    if state.halted_reason is not None:
+        return "halted", f"Pausado ({state.halted_reason})"
+
+    # Task is NOT in squeue and NOT complete.
+    # If we previously submitted a job, classify whether it exited via fast-fail or timeout.
+    if state.last_submit_ts is not None and state.next_eligible_submit_ts <= 0.0:
+        made_progress = prog.splits_done > state.last_splits_done_at_submit
+        elapsed_since_submit = now_ts - state.last_submit_ts
+        flagged_bad_node = (
+            state.last_job_id is not None and state.last_job_id in bad_node_job_ids
+        )
+        is_fast_fail = flagged_bad_node or (
+            not made_progress and elapsed_since_submit < cfg.fast_fail_threshold_sec
+        )
+
+        if is_fast_fail:
+            state.fast_fail_streak += 1
+            if state.fast_fail_streak >= cfg.max_fast_fails_per_task:
+                state.halted_reason = (
+                    f"{state.fast_fail_streak} falhas rápidas seguidas — verifique logs/{state.job_name}_{state.last_job_id or '*'}.out"
+                )
+                return "halted", f"Pausado ({state.halted_reason})"
+
+            cooldown = min(
+                float(cfg.max_cooldown_sec),
+                float(cfg.retry_cooldown_sec) * (1.5 ** (state.fast_fail_streak - 1)),
+            )
+            state.next_eligible_submit_ts = now_ts + cooldown
+            rem = int(round(cooldown))
+            cause = "nvidia-smi/GPU" if flagged_bad_node else "falha rápida"
+            return "cooldown", f"Cooldown {rem}s após {cause} (tentativa #{state.fast_fail_streak})"
+
+        # Normal wall-clock timeout or progress-bearing exit -> reset fast-fail streak & re-queue
+        state.fast_fail_streak = 0
+        state.last_submit_ts = None
+        return "submit", "Re-submetendo (retomada pós-timeout)"
+
+    if state.next_eligible_submit_ts > now_ts:
+        rem = int(round(state.next_eligible_submit_ts - now_ts))
+        return "cooldown", f"Cooldown ({rem}s restantes, streak={state.fast_fail_streak})"
+
+    # Ready for initial submission or cooldown expired
+    return "submit", "Pronto p/ Submissão"
+
+
+def run_orchestrator_loop(
+    exp_dir: Path,
+    cfg: OrchestratorConfig,
+    max_cycles: int | None = None,
+) -> bool:
+    """
+    Supervise parallel per-ontology Slurm jobs for `exp_dir` until all planned tasks
+    reach 100%, then invoke `--finalize-only`.
+    """
+    exp_cfg_path = exp_dir / "experiment_config.json"
+    if not exp_cfg_path.is_file():
+        raise FileNotFoundError(
+            f"Missing {exp_cfg_path}. Run `train_phase1_classifiers.py --prepare-only` first."
+        )
+    exp_cfg = json.loads(exp_cfg_path.read_text(encoding="utf-8"))
+    exp_name = str(exp_cfg["experiment_name"])
+    planned_tasks: list[str] = [str(t).upper() for t in exp_cfg["planned_tasks"]]
+
+    (PROJECT_ROOT / "logs").mkdir(parents=True, exist_ok=True)
+
+    states: dict[str, TaskSupervisorState] = {
+        t: TaskSupervisorState(task=t, job_name=make_slurm_job_name(exp_name, t))
+        for t in planned_tasks
+    }
+
+    cycle = 0
+    while True:
+        cycle += 1
+        now_ts = time.time()
+        progress_map = inspect_experiment_progress(exp_dir, exp_cfg, save_models=cfg.save_models)
+
+        if cfg.dry_run:
+            active_jobs: dict[str, dict[str, str]] | None = {}
+        else:
+            active_jobs = get_squeue_jobs(cfg.user)
+            if active_jobs is None:
+                print("❌ Erro temporário ao consultar squeue. Tentando novamente em 15s...", flush=True)
+                time.sleep(15)
+                continue
+
+        bad_records = read_bad_nodes_records(exp_dir)
+        bad_job_ids = {str(r.get("job_id")) for r in bad_records if r.get("job_id")}
+        excluded_nodes = (
+            select_excluded_nodes(
+                exp_dir,
+                max_excluded_nodes=cfg.max_excluded_nodes,
+                extra_exclude_nodes=cfg.extra_exclude_nodes,
+            )
+            if cfg.exclude_bad_nodes
+            else list(cfg.extra_exclude_nodes)
+        )
+
+        print("\n" + "=" * 82)
+        print(f"📊 STATUS DO TREINAMENTO NPAD — {exp_name} ({time.strftime('%Y-%m-%d %H:%M:%S')})")
+        print(f"   Pasta: {exp_dir} | Partição: {cfg.partition} | Time: {cfg.time_limit}")
+        if excluded_nodes:
+            print(f"   Nós com falha excluídos (--exclude): {','.join(excluded_nodes)}")
+        print("=" * 82)
+
+        all_done = True
+        any_halted_only = True
+        tasks_to_submit: list[str] = []
+
+        for t in planned_tasks:
+            st = states[t]
+            prog = progress_map[t]
+            active_j = active_jobs.get(st.job_name)
+            action, label = evaluate_task_action(
+                state=st,
+                prog=prog,
+                active_job=active_j,
+                bad_node_job_ids=bad_job_ids,
+                now_ts=now_ts,
+                cfg=cfg,
+            )
+
+            if action != "done":
+                all_done = False
+            if action not in ("done", "halted"):
+                any_halted_only = False
+
+            icon = {
+                "done": "[✓]",
+                "active": "[▶]",
+                "cooldown": "[⏱]",
+                "halted": "[✗]",
+                "submit": "[⏳]",
+            }[action]
+            prog_str = (
+                f"clusters {prog.clusters_done:02d}/{prog.clusters_total:02d} | "
+                f"splits {prog.splits_done:02d}/{prog.splits_total:02d} ({prog.pct:5.1f}%)"
+            )
+            print(f"{icon} {t:<8} | {prog_str} | {label}")
+
+            if action == "submit":
+                tasks_to_submit.append(t)
+
+        print("=" * 82, flush=True)
+
+        if all_done:
+            print("\n🎉 Todas as ontologias/tarefas planejadas foram concluídas no disco!")
+            if cfg.dry_run:
+                print(
+                    f"[dry-run] Executaria finalização: python -u bin/train_phase1_classifiers.py "
+                    f"--experiment-dir {exp_dir} --finalize-only"
+                )
+                return True
+            print("📦 Executando finalização unificada (`--finalize-only`) no nó de login...", flush=True)
+            run_phase1_experiment(
+                data_dir=cfg.data_dir,
+                prepared_targets_root=cfg.prepared_targets_root,
+                experiment_dir=exp_dir,
+                finalize_only=True,
+                skip_download=True,
+                save_models=cfg.save_models,
+                export_onnx=cfg.export_onnx,
+                remove_joblib_after_onnx=cfg.remove_joblib_after_onnx,
+            )
+            print("✅ Experimento finalizado com sucesso (stats.json, figuras e relatório prontos)!\n")
+            return True
+
+        if tasks_to_submit:
+            print(f"🔄 Submetendo {len(tasks_to_submit)} job(s) Slurm em paralelo:", flush=True)
+            for t in tasks_to_submit:
+                st = states[t]
+                prog = progress_map[t]
+                cmd = build_sbatch_command(
+                    exp_dir=exp_dir,
+                    task=t,
+                    job_name=st.job_name,
+                    cfg=cfg,
+                    exclude_nodes=excluded_nodes,
+                )
+                ok, job_id, msg = submit_slurm_job(cmd, dry_run=cfg.dry_run)
+                if ok:
+                    st.last_job_id = job_id
+                    st.last_submit_ts = time.time()
+                    st.last_splits_done_at_submit = prog.splits_done
+                    st.next_eligible_submit_ts = 0.0
+                    st.total_submissions += 1
+                    print(f"    ↳ 🚀 Submetido {t:<8} ({st.job_name}) -> {msg}", flush=True)
+                else:
+                    # Back off briefly if sbatch itself rejected the submission (e.g. QOS/queue limit)
+                    st.next_eligible_submit_ts = time.time() + max(60, cfg.retry_cooldown_sec)
+                    print(f"    ↳ ❌ Falha ao submeter {t:<8}: {msg}", flush=True)
+
+        if cfg.dry_run:
+            print("\n[dry-run] Simulação concluída (nenhum job real foi submetido ao Slurm).")
+            return True
+
+        if any_halted_only:
+            print(
+                "\n⚠️ Todas as tarefas incompletas atingiram o limite de falhas rápidas consecutivas. "
+                "Encerrando orquestrador para inspeção manual dos logs em `logs/`.",
+                flush=True,
+            )
+            return False
+
+        if max_cycles is not None and cycle >= max_cycles:
+            print(f"\n[info] Limite `--max-cycles {max_cycles}` atingido; encerrando supervisão.")
+            return False
+
+        print(f"💤 Aguardando {cfg.check_interval_sec}s até a próxima checagem...", flush=True)
+        time.sleep(cfg.check_interval_sec)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="NPAD login-node Slurm supervisor for parallel per-ontology Proteo-PRISM Phase 1 training.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    # Experiment resolution / preparation options
+    parser.add_argument("--experiment-dir", type=Path, default=None, help="Existing (or named) experiment directory to resume/supervise")
+    parser.add_argument("--fresh", action="store_true", default=False, help="Force creating a brand-new experiment instead of auto-resuming an incomplete matching one")
+    parser.add_argument("--skip-prepare", action="store_true", default=False, help="Skip `--prepare-only` when `--experiment-dir` already contains `experiment_config.json`")
+    parser.add_argument("--data-dir", type=Path, default=PROJECT_ROOT / "data", help="Path to ./data directory")
+    parser.add_argument("--prepared-targets-root", type=Path, default=PROJECT_ROOT / "outputs" / "prepared_targets", help="Root for semi-ready target Parquets")
+    parser.add_argument("--planned-tasks", nargs="+", choices=["MF", "BP", "CC", "DEEPLOC"], default=["MF", "BP", "CC", "DEEPLOC"], help="All ontologies/tasks to run as separate parallel Slurm GPU jobs")
+    parser.add_argument("--test-perc", type=float, default=0.08)
+    parser.add_argument("--n-splits", type=int, default=5)
+    parser.add_argument("--min-proteins", type=int, default=40)
+    parser.add_argument("--min-cluster-size", type=int, default=24)
+    parser.add_argument("--max-cluster-size", type=int, default=48)
+    parser.add_argument("--rep-perc", type=float, default=0.08)
+    parser.add_argument("--significant-k", type=int, default=None)
+    parser.add_argument("--splits-mode", choices=["first_last", "all"], default="first_last")
+    parser.add_argument("--active-splits", type=int, nargs="+", default=None)
+    parser.add_argument("--plm-tag", type=str, default="esm2_150")
+    parser.add_argument("--plm-model", type=str, default="facebook/esm2_t30_150M_UR50D")
+    parser.add_argument("--extra-features", nargs="*", default=None, help="Optional override for all tasks (default: per-task data/refs/best_extra_features.json)")
+    parser.add_argument("--no-extra-features", action="store_true", default=False)
+    parser.add_argument("--experiment-type", type=str, default="phase1_npad_24_48_best_features")
+    parser.add_argument("--nan-to-info-ratio", type=float, default=0.05)
+    parser.add_argument("--min-eval-positives", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--no-save-models", action="store_true", default=False)
+    parser.add_argument("--export-onnx", action="store_true", default=False)
+    parser.add_argument("--remove-joblib-after-onnx", action="store_true", default=False)
+
+    # Slurm scheduling & retry options
+    parser.add_argument("--worker-template", type=Path, default=DEFAULT_WORKER_TEMPLATE)
+    parser.add_argument("--partition", type=str, default="gpu-8-v100")
+    parser.add_argument("--gpus-per-node", type=int, default=1)
+    parser.add_argument("--cpus-per-task", type=int, default=10)
+    parser.add_argument("--mem", type=str, default="42G")
+    parser.add_argument("--time-limit", type=str, default="10:00:00")
+    parser.add_argument("--check-interval-sec", type=int, default=60)
+    parser.add_argument("--fast-fail-threshold-sec", type=int, default=120)
+    parser.add_argument("--retry-cooldown-sec", type=int, default=120)
+    parser.add_argument("--max-cooldown-sec", type=int, default=600)
+    parser.add_argument("--max-fast-fails-per-task", type=int, default=15)
+    parser.add_argument("--no-exclude-bad-nodes", action="store_true", default=False)
+    parser.add_argument("--max-excluded-nodes", type=int, default=3)
+    parser.add_argument("--exclude-nodes", type=str, default="", help="Optional comma-separated extra Slurm nodes to exclude")
+    parser.add_argument("--user", type=str, default=os.environ.get("USER", "pdaasobrinho"))
+    parser.add_argument("--dry-run", action="store_true", default=False, help="Prepare/inspect experiment and print sbatch commands without submitting")
+    parser.add_argument("--max-cycles", type=int, default=None, help="Optional maximum polling cycles before exiting")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+
+    # Step 1: Prepare or resume shared experiment workspace on the login node
+    if args.experiment_dir is not None and args.skip_prepare and (args.experiment_dir / "experiment_config.json").is_file():
+        exp_dir = args.experiment_dir.resolve()
+        print(f"[skip-prepare] Using prepared experiment workspace: {exp_dir}", flush=True)
+    else:
+        exp_dir, _ = run_phase1_experiment(
+            data_dir=args.data_dir,
+            prepared_targets_root=args.prepared_targets_root,
+            test_perc=args.test_perc,
+            n_splits_param=args.n_splits,
+            min_proteins=args.min_proteins,
+            min_cluster_size=args.min_cluster_size,
+            max_cluster_size=args.max_cluster_size,
+            tasks=args.planned_tasks,
+            planned_tasks=args.planned_tasks,
+            rep_perc=args.rep_perc,
+            significant_k=args.significant_k,
+            splits_mode=args.splits_mode,
+            explicit_active_splits=args.active_splits,
+            plm_tag=args.plm_tag,
+            plm_model=args.plm_model,
+            extra_features=[] if args.no_extra_features else args.extra_features,
+            experiment_type=args.experiment_type,
+            experiment_dir=args.experiment_dir,
+            resume=not args.fresh,
+            prepare_only=True,
+            min_eval_positives=args.min_eval_positives,
+            nan_to_info_ratio=args.nan_to_info_ratio,
+            save_models=not args.no_save_models,
+            seed=args.seed,
+        )
+
+    extra_excl = [n.strip() for n in args.exclude_nodes.split(",") if n.strip()]
+    cfg = OrchestratorConfig(
+        worker_template=args.worker_template,
+        partition=args.partition,
+        gpus_per_node=args.gpus_per_node,
+        cpus_per_task=args.cpus_per_task,
+        mem=args.mem,
+        time_limit=args.time_limit,
+        check_interval_sec=args.check_interval_sec,
+        fast_fail_threshold_sec=args.fast_fail_threshold_sec,
+        retry_cooldown_sec=args.retry_cooldown_sec,
+        max_cooldown_sec=args.max_cooldown_sec,
+        max_fast_fails_per_task=args.max_fast_fails_per_task,
+        exclude_bad_nodes=not args.no_exclude_bad_nodes,
+        max_excluded_nodes=args.max_excluded_nodes,
+        extra_exclude_nodes=extra_excl,
+        user=args.user,
+        data_dir=args.data_dir,
+        prepared_targets_root=args.prepared_targets_root,
+        save_models=not args.no_save_models,
+        export_onnx=args.export_onnx,
+        remove_joblib_after_onnx=args.remove_joblib_after_onnx,
+        dry_run=args.dry_run,
+    )
+
+    ok = run_orchestrator_loop(exp_dir=exp_dir, cfg=cfg, max_cycles=args.max_cycles)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
+

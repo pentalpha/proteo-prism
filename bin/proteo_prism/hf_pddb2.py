@@ -109,6 +109,8 @@ def _resolve_default_pddb2_dir(pddb2_dir: Path | str | None = None) -> Path | No
 AUX_LOCAL_FEATURE_FILES: dict[str, tuple[str, str]] = {
     "interpro": ("emb.interpro_autoencoded.parquet", "emb"),
     "taxid": ("emb.taxid_autoencoded.parquet", "emb"),
+    "physic_core6_5bins": ("emb.physic_features.parquet", "physic_core6_5bins"),
+    "physic_core8_4bins": ("emb.physic_features.parquet", "physic_core8_4bins"),
 }
 
 
@@ -119,6 +121,13 @@ def _resolve_local_feature_parquet(pddb2_dir: Path, plm_tag: str, col: str) -> t
         if not cand.is_file() and (pddb2_dir.parent / fname).is_file():
             cand = pddb2_dir.parent / fname
         return cand, raw_col
+    for cand in (
+        pddb2_dir / f"{plm_tag}.{col}.parquet",
+        pddb2_dir / f"emb.{plm_tag}_{col}.parquet",
+        pddb2_dir / f"emb.{plm_tag}.{col}.parquet",
+    ):
+        if cand.is_file():
+            return cand, col
     return pddb2_dir / f"{plm_tag}.{col}.parquet", col
 
 

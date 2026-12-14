@@ -1113,7 +1113,15 @@ def convert_cluster_to_onnx(
         )
         bp_raw = _load_json_if_exists(bp_file) or {}
         if task_name in bp_raw:
-            poolings = [str(p) for p in bp_raw[task_name]]
+            base_p = [str(p) for p in bp_raw[task_name]]
+            ef_file = (
+                Path(data_dir) / "refs" / "best_extra_features.json"
+                if (Path(data_dir) / "refs" / "best_extra_features.json").exists()
+                else Path(data_dir) / "pddb2" / "best_extra_features.json"
+            )
+            ef_raw = _load_json_if_exists(ef_file) or {}
+            extra_p = [str(f) for f in ef_raw.get(task_name, []) if str(f) not in base_p]
+            poolings = [*base_p, *extra_p]
 
     # 2. Load and convert every fold `.joblib` -> `fold_<k>.onnx`
     loaded_models: list[Any] = []

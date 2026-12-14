@@ -208,7 +208,15 @@ class PyBoostGPUClusterMetaModel:
                 else self.data_dir / "pddb2" / "best_poolings.json"
             )
             bp_map = _load_json_opt(bp_file) or {}
-            self.poolings = [str(p) for p in bp_map.get(self.task, [])]
+            base_p = [str(p) for p in bp_map.get(self.task, [])]
+            ef_file = (
+                self.data_dir / "refs" / "best_extra_features.json"
+                if (self.data_dir / "refs" / "best_extra_features.json").exists()
+                else self.data_dir / "pddb2" / "best_extra_features.json"
+            )
+            ef_map = _load_json_opt(ef_file) or {}
+            extra_p = [str(f) for f in ef_map.get(self.task, []) if str(f) not in base_p]
+            self.poolings = [*base_p, *extra_p]
         else:
             self.poolings = []
 

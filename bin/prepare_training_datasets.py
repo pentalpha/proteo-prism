@@ -15,6 +15,10 @@ if str(BIN_DIR) not in sys.path:
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
 
+from proteo_prism.phase1_data import (
+    load_best_extra_features,
+    resolve_ref_config_path,
+)
 from proteo_prism.prepared_datasets import (
     ALL_POOLINGS,
     prepare_feature_parquets,
@@ -92,11 +96,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    extra_by_task = load_best_extra_features(
+        resolve_ref_config_path(args.data_dir, "best_extra_features.json")
+    )
+    extra_union = [f for t in args.tasks for f in extra_by_task.get(t.upper(), [])]
+    poolings_to_prepare = list(dict.fromkeys([*ALL_POOLINGS, *extra_union]))
     features_dir = prepare_feature_parquets(
         split_dir=args.split_dir,
         pddb2_dir=args.data_dir / "pddb2",
         plm_tag=args.plm_tag,
-        poolings=ALL_POOLINGS,
+        poolings=poolings_to_prepare,
         overwrite=args.overwrite,
     )
 

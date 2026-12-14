@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -17,6 +18,15 @@ from typing import TextIO
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+
+
+def _unique_tmp_path(path: Path, suffix_ext: str = "") -> Path:
+    """Create a host/PID/thread-unique sibling temp file path for atomic `os.replace` on NFS/Lustre."""
+    host = socket.gethostname().split(".")[0]
+    tag = f"{host}.{os.getpid()}.{threading.get_ident()}"
+    if suffix_ext:
+        return path.with_name(f".{path.stem}.{tag}.tmp{suffix_ext}")
+    return path.with_name(f".{path.name}.{tag}.tmp")
 
 
 def _fmt_duration(seconds: float | None) -> str:
@@ -263,6 +273,110 @@ class OverallProgressTracker:
         self.last_completed_desc = f"{task_key} / {cluster_id} / split_{fold_k}"
         return self.save()
 
+    def sync_from_disk(
+        self,
+        runs_dir: Path,
+        val_metrics_dir: Path,
+        planned_tasks: dict[str, list[dict]],
+        current_task: str | None = ...,  # type: ignore[assignment]
+        last_event: str | None = None,
+        save_after: bool = True,
+    ) -> dict:
+        """
+        Reconstruct per-task and overall progress counters directly from on-disk
+        `runs/<cluster_id>/split_<k>/split_summary.json` and
+        `validation_metrics/<cluster_id>_cluster_summary.json` files.
+
+        This guarantees 100% consistency when resuming across multiple Slurm jobs
+        (after wall-clock timeouts) and when multiple single-ontology Slurm workers
+        run concurrently in the same `<exp_dir>`.
+        """
+        if current_task is not ...:
+            self.current_task = current_task
+        if last_event is not None:
+            self.last_completed_desc = last_event
+
+        for task_key, cluster_list in planned_tasks.items():
+            if task_key not in self.task_state:
+                continue
+            st = self.task_state[task_key]
+            models_done = 0
+            cat_units_done = 0
+            clusters_completed = 0
+            cats_fully_completed = 0
+            fit_sec_total = 0.0
+            latest_oof: float | None = None
+            latest_completed_ts: str = ""
+
+            for c_info in cluster_list:
+                cid = str(c_info["cluster_id"])
+                n_terms = int(c_info["n_terms"])
+                splits_done_for_cluster = 0
+                for fold_k in self.active_splits:
+                    sp_path = runs_dir / cid / f"split_{fold_k}" / "split_summary.json"
+                    if sp_path.is_file():
+                        try:
+                            sp_data = json.loads(sp_path.read_text(encoding="utf-8"))
+                            fit_sec_total += float(sp_data.get("fit_time_sec", 0.0) or 0.0)
+                            models_done += 1
+                            cat_units_done += n_terms
+                            splits_done_for_cluster += 1
+                        except Exception:
+                            pass
+
+                cs_path = val_metrics_dir / f"{cid}_cluster_summary.json"
+                is_cluster_done = False
+                if cs_path.is_file():
+                    try:
+                        cs_data = json.loads(cs_path.read_text(encoding="utf-8"))
+                        t_stats = cs_data.get("task_stats", {})
+                        if t_stats.get("active_splits") == self.active_splits:
+                            is_cluster_done = True
+                            oof_m = t_stats.get("oof_validation_combined") or {}
+                            oof_ov = oof_m.get("Overall Score")
+                            comp_ts = str(cs_data.get("completed_at", ""))
+                            if oof_ov is not None and comp_ts >= latest_completed_ts:
+                                latest_completed_ts = comp_ts
+                                latest_oof = round(float(oof_ov), 6)
+                    except Exception:
+                        pass
+                elif splits_done_for_cluster >= self.n_splits_per_cluster:
+                    is_cluster_done = True
+
+                if is_cluster_done:
+                    clusters_completed += 1
+                    cats_fully_completed += n_terms
+
+            st["n_models_done"] = models_done
+            st["cat_split_units_done"] = cat_units_done
+            st["effective_categories_trained"] = round(
+                cat_units_done / self.n_splits_per_cluster, 2
+            )
+            st["n_clusters_completed"] = clusters_completed
+            st["n_categories_fully_completed"] = cats_fully_completed
+            st["elapsed_fit_sec"] = round(fit_sec_total, 2)
+            if latest_oof is not None:
+                st["latest_oof_overall"] = latest_oof
+
+            if st["n_clusters_planned"] > 0 and clusters_completed >= st["n_clusters_planned"]:
+                st["status"] = "completed"
+            elif models_done > 0 or task_key == self.current_task:
+                st["status"] = "in_progress"
+                if st["started_monotonic"] is None:
+                    st["started_monotonic"] = self.started_monotonic
+            else:
+                st["status"] = "pending"
+
+        if all(
+            st["n_clusters_planned"] == 0 or st["n_clusters_completed"] >= st["n_clusters_planned"]
+            for st in self.task_state.values()
+        ):
+            self.current_task = None
+
+        if save_after:
+            return self.save()
+        return self._build_snapshot()
+
     def mark_all_finished(self) -> None:
         self.current_task = None
         for st in self.task_state.values():
@@ -274,7 +388,9 @@ class OverallProgressTracker:
     def _build_snapshot(self) -> dict:
         now_mono = time.monotonic()
         now_dt = datetime.now()
-        elapsed_wall_sec = max(0.0, now_mono - self.started_monotonic)
+        local_wall_sec = max(0.0, now_mono - self.started_monotonic)
+        total_fit_sec = sum(float(t["elapsed_fit_sec"]) for t in self.task_state.values())
+        elapsed_wall_sec = max(local_wall_sec, total_fit_sec)
 
         done_cat_units = sum(t["cat_split_units_done"] for t in self.task_state.values())
         done_models = sum(t["n_models_done"] for t in self.task_state.values())
@@ -313,11 +429,12 @@ class OverallProgressTracker:
             ct_total_units = ct["cat_split_units_planned"]
             ct_rem_units = max(0, ct_total_units - ct_done_units)
             ct_pct = 100.0 * ct_done_units / ct_total_units if ct_total_units > 0 else 100.0
-            ct_elapsed_wall = (
+            ct_local_wall = (
                 max(0.0, now_mono - ct["started_monotonic"])
                 if ct["started_monotonic"] is not None
                 else 0.0
             )
+            ct_elapsed_wall = max(ct_local_wall, float(ct["elapsed_fit_sec"]))
             if ct_rem_units == 0:
                 ct_eta_sec: float | None = 0.0
             elif ct_done_units > 0:
@@ -505,9 +622,9 @@ class OverallProgressTracker:
         ax_tk.grid(True, axis="x", linestyle="--", alpha=0.3)
 
         fig.subplots_adjust(left=0.09, right=0.98, top=0.90, bottom=0.10)
-        tmp_png = self.plot_path.with_suffix(".tmp.png")
+        tmp_png = _unique_tmp_path(self.plot_path, suffix_ext=".png")
         fig.savefig(tmp_png, dpi=160)
-        tmp_png.replace(self.plot_path)
+        os.replace(tmp_png, self.plot_path)
 
     @staticmethod
     def _ascii_bar(pct: float, width: int = 32) -> str:
@@ -571,15 +688,18 @@ class OverallProgressTracker:
 
     def save(self) -> dict:
         snap = self._build_snapshot()
-        self.json_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_json = self.json_path.with_suffix(".tmp.json")
-        tmp_json.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        tmp_json.replace(self.json_path)
+        try:
+            self.json_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_json = _unique_tmp_path(self.json_path, suffix_ext=".json")
+            tmp_json.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_json, self.json_path)
 
-        txt_path = self.json_path.with_suffix(".txt")
-        tmp_txt = self.json_path.with_suffix(".tmp.txt")
-        tmp_txt.write_text(self._format_text_report(snap), encoding="utf-8")
-        tmp_txt.replace(txt_path)
+            txt_path = self.json_path.with_suffix(".txt")
+            tmp_txt = _unique_tmp_path(txt_path, suffix_ext=".txt")
+            tmp_txt.write_text(self._format_text_report(snap), encoding="utf-8")
+            os.replace(tmp_txt, txt_path)
 
-        self._render_plot(snap)
+            self._render_plot(snap)
+        except OSError as exc:
+            sys.stderr.write(f"[progress-tracker warning] Non-fatal dashboard write error: {exc}\n")
         return snap

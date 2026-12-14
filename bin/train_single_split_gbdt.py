@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import socket
 import sys
 
 # Force unbuffered stdout/stderr immediately
@@ -40,11 +42,24 @@ from proteo_prism.training import (
 )
 
 
+def _unique_tmp_path(path: Path) -> Path:
+    host = socket.gethostname().split(".")[0]
+    return path.with_name(f".{path.name}.{host}.{os.getpid()}.tmp")
+
+
 def _atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.tmp")
+    tmp = _unique_tmp_path(path)
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    os.replace(tmp, path)
+
+
+def _atomic_save_npy(path: Path, arr: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    host = socket.gethostname().split(".")[0]
+    tmp = path.with_name(f".{path.stem}.{host}.{os.getpid()}.tmp.npy")
+    np.save(tmp, arr)
+    os.replace(tmp, path)
 
 
 def run_single_split_job(job_config_path: Path) -> None:
@@ -170,13 +185,13 @@ def run_single_split_job(job_config_path: Path) -> None:
     )
 
     val_pred: np.ndarray = fold_out["val_pred"]
-    np.save(work_dir / "val_pred.npy", val_pred)
-    (work_dir / "val_ids.json").write_text(json.dumps(va_ids_k), encoding="utf-8")
+    _atomic_save_npy(work_dir / "val_pred.npy", val_pred)
+    _atomic_write_json(work_dir / "val_ids.json", va_ids_k)  # type: ignore[arg-type]
 
     if predict_test and fold_out["test_pred"] is not None:
-        np.save(work_dir / "test_pred.npy", fold_out["test_pred"])
+        _atomic_save_npy(work_dir / "test_pred.npy", fold_out["test_pred"])
         if test_ids is not None:
-            (work_dir / "test_ids.json").write_text(json.dumps(test_ids), encoding="utf-8")
+            _atomic_write_json(work_dir / "test_ids.json", test_ids)  # type: ignore[arg-type]
 
     # Compute per-split leave-out validation metrics
     parents_dict = children_dict = go_sort_ont = None
@@ -210,8 +225,10 @@ def run_single_split_job(job_config_path: Path) -> None:
     _atomic_write_json(work_dir / "split_summary.json", fold_eval)
     _atomic_write_json(val_metrics_out_path, fold_eval)
 
+    ov_val = fold_eval.get("Overall Score")
+    ov_str = f"{100 * ov_val:.2f}%" if ov_val is not None else "N/A"
     print(
-        f"    -> [{cluster_id} | Split {fold_k}] Val Overall={100 * fold_eval['Overall Score']:.2f}% "
+        f"    -> [{cluster_id} | Split {fold_k}] Val Overall={ov_str} "
         f"(OWA={100 * (fold_eval['OWA Score'] or 0):.2f}%, "
         f"CWA={100 * (fold_eval['CWA Score'] or 0):.2f}%, "
         f"trees={fold_out['best_trees']}, time={fold_out['fit_time_sec']:.1f}s)",
