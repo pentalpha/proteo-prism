@@ -41,6 +41,8 @@ PLM_POOLINGS = ["mean", "parti", "std", "max"]
 AUX_AUTOENCODED_FILES: dict[str, str] = {
     "interpro": "emb.interpro_autoencoded.parquet",
     "taxid": "emb.taxid_autoencoded.parquet",
+    "physic_core6_5bins": "emb.physic_features.parquet",
+    "physic_core8_4bins": "emb.physic_features.parquet",
 }
 DEFAULT_EXTRA_FEATURES = ["interpro", "taxid"]
 ALL_POOLINGS = [*PLM_POOLINGS, *DEFAULT_EXTRA_FEATURES]
@@ -73,8 +75,19 @@ def prepare_feature_parquets(
             return out_dir
         print(
             f"[rebuild] Existing semi-ready feature parquets at {out_dir} are missing "
-            f"{missing_cols}; regenerating all splits with {poolings} ..."
+            f"{missing_cols}; regenerating all splits ..."
         )
+        # Preserve already-present columns + include any available aux feature parquets so
+        # subsequent runs with other aux features do not trigger another rebuild.
+        extra_avail = [
+            k for k, fn in AUX_AUTOENCODED_FILES.items()
+            if (pddb2_dir / fn).exists() or (pddb2_dir.parent / fn).exists()
+        ]
+        poolings = list(dict.fromkeys([*existing_cols, *poolings, *extra_avail]))
+        # Keep canonical ordering: PLM poolings first, then aux features
+        plm_first = [c for c in PLM_POOLINGS if c in poolings]
+        rest = [c for c in poolings if c not in plm_first]
+        poolings = [*plm_first, *rest]
 
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()

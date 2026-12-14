@@ -50,6 +50,7 @@ from proteo_prism.gene_ontology import create_ontology_dictionaries_full
 from proteo_prism.go_data import DEFAULT_EVIDENCE_COLS
 from proteo_prism.optimization_utils import evaluate_predictions_filtered
 from proteo_prism.phase1_data import (
+    load_best_extra_features,
     load_best_gbdt_params,
     load_best_poolings,
     resolve_ref_config_path,
@@ -346,8 +347,20 @@ def run_phase1_experiment(
     if export_onnx and not save_models:
         save_models = True
     tasks_list = [t.upper() for t in (tasks or ["MF", "BP"])]
-    extra_feats_list = (
-        list(DEFAULT_EXTRA_FEATURES) if extra_features is None else [str(f) for f in extra_features]
+    default_extra_by_task = load_best_extra_features(
+        resolve_ref_config_path(data_dir, "best_extra_features.json")
+    )
+    if extra_features is None:
+        extra_by_task = {
+            t: list(default_extra_by_task.get(t, DEFAULT_EXTRA_FEATURES))
+            for t in tasks_list
+        }
+    else:
+        explicit_ef = [str(f) for f in extra_features]
+        extra_by_task = {t: list(explicit_ef) for t in tasks_list}
+    # Union of extra features used across requested tasks (for backwards-compatible summary & parquet prep)
+    extra_feats_list = list(
+        dict.fromkeys(f for t in tasks_list for f in extra_by_task.get(t, []))
     )
     t_start = time.time()
     started_dt = datetime.now()
@@ -373,7 +386,7 @@ def run_phase1_experiment(
         print(f"  Experiment dir   : {exp_dir}")
         print(f"  Real-time log    : {exp_dir / 'training.log'}")
         print(f"  Tasks requested  : {tasks_list}")
-        print(f"  Extra features   : {extra_feats_list} (concatenated at end of PLM poolings)")
+        print(f"  Extra features   : {extra_by_task} (concatenated at end of PLM poolings)")
         print(
             f"  Split params     : test_perc={test_perc:.2f}, n_splits={n_splits_param} "
             f"(splits_mode={splits_mode})"
@@ -545,9 +558,10 @@ def run_phase1_experiment(
             weights = np.array(meta["weights"], dtype=np.float64)
             soft_cfg = meta.get("soft_labeling")
             base_poolings = list(poolings_by_task[base_ont])
+            task_extra = extra_by_task.get(base_ont, extra_feats_list)
             task_poolings = [
                 *base_poolings,
-                *[f for f in extra_feats_list if f not in base_poolings],
+                *[f for f in task_extra if f not in base_poolings],
             ]
             gbdt_params = {
                 k: v for k, v in gbdt_params_by_task[base_ont].items() if not k.startswith("_")
@@ -809,6 +823,7 @@ def run_phase1_experiment(
             "total_runtime_sec": total_runtime_sec,
             "plm_model": plm_model,
             "extra_features": extra_feats_list,
+            "extra_features_by_task": extra_by_task,
             "tasks_trained": tasks_list,
             "clustering_name": clustering_dir.name,
             "clustering_params": {
@@ -982,8 +997,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--extra-features",
         nargs="*",
-        default=DEFAULT_EXTRA_FEATURES,
-        help="Auxiliary autoencoded feature blocks concatenated after PLM poolings (default: interpro taxid)",
+        default=None,
+        help="Explicit auxiliary feature blocks concatenated after PLM poolings (default: per-task recipe from data/refs/best_extra_features.json)",
     )
     parser.add_argument(
         "--no-extra-features",

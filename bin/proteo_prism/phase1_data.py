@@ -128,6 +128,20 @@ def load_best_poolings(json_path: Path) -> dict[str, list[str]]:
     return {k.upper(): [str(p) for p in v] for k, v in raw.items()}
 
 
+def load_best_extra_features(json_path: Path) -> dict[str, list[str]]:
+    """Load task-specific auxiliary feature lists from `best_extra_features.json`."""
+    json_path = _resolve_existing_config_file(json_path)
+    if not json_path.exists():
+        return {
+            "MF": ["interpro", "taxid"],
+            "BP": ["interpro", "taxid"],
+            "CC": ["interpro", "taxid", "physic_core6_5bins"],
+            "DEEPLOC": [],
+        }
+    raw = json.loads(json_path.read_text(encoding="utf-8"))
+    return {k.upper(): [str(p) for p in v] for k, v in raw.items()}
+
+
 def load_go_ia_dict(ia_path: Path) -> dict[str, float]:
     ia_dict: dict[str, float] = {}
     with open(ia_path, "r", encoding="utf-8") as f:

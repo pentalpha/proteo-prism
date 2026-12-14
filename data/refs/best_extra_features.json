@@ -1,0 +1,17 @@
+{
+    "MF": [
+        "interpro",
+        "taxid"
+    ],
+    "DEEPLOC": [],
+    "CC": [
+        "interpro",
+        "taxid",
+        "physic_core6_5bins"
+    ],
+    "BP": [
+        "interpro",
+        "taxid"
+    ]
+}
+
