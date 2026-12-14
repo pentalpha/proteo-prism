@@ -1,8 +1,8 @@
 """GO graph loading, True-Path propagation, and PDDB 2 term frequency computation."""
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 
-import ia as ia_tool
 import networkx as nx
 import obonet
 import polars as pl
@@ -49,10 +49,36 @@ class OntologyTermData:
     removed_zero_ia: int
 
 
+def _clean_ontology_edges_fallback(ontology: nx.MultiDiGraph) -> nx.MultiDiGraph:
+    """Keep only intra-namespace `is_a` and `part_of` edges (mirrors InformationAccretion)."""
+    cleaned = ontology.copy()
+    to_remove = [
+        (u, v, k)
+        for u, v, k in cleaned.edges(keys=True)
+        if k not in ("is_a", "part_of")
+        or cleaned.nodes[u].get("namespace") != cleaned.nodes[v].get("namespace")
+    ]
+    cleaned.remove_edges_from(to_remove)
+    return cleaned
+
+
+def _import_ia_tool():
+    ext_dir = Path(__file__).resolve().parents[2] / "external_tools" / "InformationAccretion"
+    if ext_dir.is_dir() and str(ext_dir) not in sys.path:
+        sys.path.insert(0, str(ext_dir))
+    import ia as ia_tool  # type: ignore[import-not-found]
+
+    return ia_tool
+
+
 def load_clean_go_graph(obo_path: Path) -> nx.MultiDiGraph:
     """Load GO OBO graph keeping only intra-ontology is_a and part_of edges."""
     raw_graph = obonet.read_obo(str(obo_path), ignore_obsolete=True)
-    return ia_tool.clean_ontology_edges(raw_graph)
+    try:
+        ia_tool = _import_ia_tool()
+        return ia_tool.clean_ontology_edges(raw_graph)
+    except ImportError:
+        return _clean_ontology_edges_fallback(raw_graph)
 
 
 def load_ia_dict(ia_path: Path) -> dict[str, float]:
@@ -84,6 +110,7 @@ def prepare_ontology_terms(
 
     cfg = ONTOLOGY_CONFIG[ont]
     evidence_cols = evidence_cols or DEFAULT_EVIDENCE_COLS
+    ia_tool = _import_ia_tool()
     subont = ia_tool.fetch_aspect(go_graph, cfg["root"])
 
     valid_nodes = set(subont.nodes)

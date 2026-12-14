@@ -1,11 +1,19 @@
 """Compute Information Accretion (IA) for GO terms from PDDB 2 using external_tools/InformationAccretion."""
 import argparse
+import sys
 import tempfile
 from pathlib import Path
 
-import ia as ia_tool
 import obonet
 import polars as pl
+
+
+def _import_ia_tool():
+    ext_dir = Path(__file__).resolve().parents[1] / "external_tools" / "InformationAccretion"
+    if ext_dir.is_dir() and str(ext_dir) not in sys.path:
+        sys.path.insert(0, str(ext_dir))
+    import ia as ia_tool
+    return ia_tool
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
@@ -23,6 +31,7 @@ def build_positive_annotations_df(
     evidence_cols: list[str],
 ) -> pl.DataFrame:
     """Collect unique positive (EntryID, term, aspect) rows present in the GO graph."""
+    ia_tool = _import_ia_tool()
     ontology = ia_tool.clean_ontology_edges(obonet.read_obo(str(obo_path), ignore_obsolete=True))
     valid_by_ns: dict[str, set[str]] = {
         "molecular_function": set(),
@@ -75,6 +84,7 @@ def compute_go_ia(
 
     annot_df = build_positive_annotations_df(pddb2_dir=pddb2_dir, obo_path=obo_path, evidence_cols=evidence_cols)
     out_file.parent.mkdir(parents=True, exist_ok=True)
+    ia_tool = _import_ia_tool()
 
     with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=True) as tmp:
         annot_df.write_csv(tmp.name, separator="\t")

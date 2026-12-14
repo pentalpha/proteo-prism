@@ -1731,7 +1731,22 @@ class _SplitONNXRunner:
         self._ort_session: Any = None
         self.backend_name: str = "onnxruntime"
 
-        use_custom_ort_opts = (n_threads is not None) or (
+        resolved_threads = n_threads
+        if resolved_threads is None:
+            for env_var in ("SLURM_CPUS_PER_TASK", "OMP_NUM_THREADS"):
+                raw_env = os.environ.get(env_var, "").strip()
+                if raw_env.isdigit() and int(raw_env) > 0:
+                    resolved_threads = int(raw_env)
+                    break
+        if resolved_threads is None:
+            resolved_threads = max(1, min(8, os.cpu_count() or 1))
+
+        in_slurm_or_bounded = (
+            n_threads is not None
+            or bool(os.environ.get("SLURM_JOB_ID") or os.environ.get("SLURM_CPUS_PER_TASK"))
+            or (os.cpu_count() or 0) > 16
+        )
+        use_custom_ort_opts = in_slurm_or_bounded or (
             providers is not None and list(providers) != ["CPUExecutionProvider"]
         )
         if prefer_pyboost_wrapper and not use_custom_ort_opts:
@@ -1747,8 +1762,8 @@ class _SplitONNXRunner:
         import onnxruntime as ort
 
         sess_opts = ort.SessionOptions()
-        if n_threads is not None and n_threads > 0:
-            sess_opts.intra_op_num_threads = int(n_threads)
+        sess_opts.intra_op_num_threads = int(resolved_threads)
+        sess_opts.inter_op_num_threads = 1
         chosen_providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
         self._ort_session = ort.InferenceSession(
             str(self.onnx_path),

@@ -6,7 +6,9 @@ data/*.parquet
 data/pddb2
 data/.hf_cache
 external_tools/InformationAccretion
-
+env/
+env
+logs/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
