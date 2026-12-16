@@ -364,73 +364,144 @@ def plot_experiment_metrics_summary(stats_dict: dict, out_path: Path) -> None:
     plt.close(fig)
 
 
+def _resolve_deeploc_freq_and_ia(project_root: Path | None = None) -> tuple[float, float]:
+    """
+    Compute `(freq_mean, ia_mean)` in bits across the 15 DeepLoc categories from
+    `data/pddb2/deeploc.parquet` (`IA(c) = -log2(P(c))` since DeepLoc categories sit
+    directly under the root). Falls back to exact precomputed PDDB 2 constants if unavailable.
+    """
+    cand_roots = []
+    if project_root is not None:
+        cand_roots.append(project_root)
+    cand_roots.append(Path(__file__).resolve().parents[2])
+    for root in cand_roots:
+        pq = root / "data" / "pddb2" / "deeploc.parquet"
+        if pq.is_file():
+            try:
+                import polars as pl
+
+                df = pl.read_parquet(pq)
+                cats = [c for c in df.columns if c != "id"]
+                if cats and df.height > 0:
+                    counts = [int(df[c].cast(pl.Int64).sum()) for c in cats]
+                    ias = [-float(np.log2(cnt / df.height)) for cnt in counts if cnt > 0]
+                    if counts and ias:
+                        return float(np.mean(counts)), float(np.mean(ias))
+            except Exception:
+                pass
+    return 4997.07, 3.561
+
+
 def generate_performance_ia_freq_plots(
     stats_dict: dict,
     experiment_dir: Path,
     clusterings_root: Path | None = None,
 ) -> list[Path]:
     """
-    Generate `IA x Freq` scatter plots where trained cluster models are colored by:
-      - OWA Score
-      - CWA Score
-      - Overall Score
-    Produces one figure for OOF Validation (`figures/perf_ia_freq_oof.png`) and one
-    for Time-Split Test Ensemble (`figures/perf_ia_freq_test.png`), with one row per
-    trained GO ontology (MF, BP, CC) and 3 columns (OWA, CWA, Overall).
-    Untrained clusters from `clusters.json` (if available) are shown in light grey
-    in the background to preserve the full ontology Freq x IA landscape.
+    Generate visual 2-panel performance figures (`figures/perf_ia_freq_oof.png` and
+    `figures/perf_ia_freq_test.png`) combining all tasks (`MF`, `BP`, `CC`, `DEEPLOC`):
+
+      - Plot 1 (left): `Freq x IA` landscape colored by `Overall Score (%)`, marker size
+        proportional to cluster category count (`n_targets`), task-specific marker shapes,
+        and NO marker outlines.
+      - Plot 2 (right): `X = CWA Score (%)`, `Y = OWA Score (%)`, color = `Overall Score (%)`,
+        size = cluster category count (`n_targets`), same task-specific marker shapes, and
+        NO marker outlines.
     """
     tasks_stats = stats_dict.get("statistics", {}).get("tasks", {})
     if not tasks_stats:
         return []
 
-    # Group trained GO clusters by ontology (skip DeepLoc)
+    project_root = clusterings_root.parent.parent if clusterings_root is not None else None
+    dl_freq_default, dl_ia_default = _resolve_deeploc_freq_and_ia(project_root)
+
+    # Collect trained cluster/task records across MF, BP, CC, and DEEPLOC
     by_ont: dict[str, list[dict]] = {}
+    all_cat_counts: list[int] = []
     for task_key, t_info in tasks_stats.items():
         ont = str(t_info.get("base_ontology") or task_key.split(":")[0]).upper()
-        if ont not in ("MF", "BP", "CC"):
+        if ont not in ("MF", "BP", "CC", "DEEPLOC"):
             continue
-        c_meta = t_info.get("cluster_metadata") or {}
+        c_meta = dict(t_info.get("cluster_metadata") or {})
+        if ont == "DEEPLOC":
+            if not c_meta.get("freq_mean"):
+                c_meta["freq_mean"] = dl_freq_default
+            if c_meta.get("ia_mean") is None:
+                c_meta["ia_mean"] = dl_ia_default
         if c_meta.get("freq_mean") is None or c_meta.get("ia_mean") is None:
             continue
-        by_ont.setdefault(ont, []).append(t_info)
 
-    ont_order = [o for o in ("MF", "BP", "CC") if o in by_ont]
-    if not ont_order:
+        n_cats = int(t_info.get("n_targets") or c_meta.get("n_terms") or (15 if ont == "DEEPLOC" else 30))
+        rec = {
+            **t_info,
+            "_ont": ont,
+            "_freq_mean": float(c_meta["freq_mean"]),
+            "_ia_mean": float(c_meta["ia_mean"]),
+            "_n_cats": n_cats,
+        }
+        by_ont.setdefault(ont, []).append(rec)
+        all_cat_counts.append(n_cats)
+
+    task_order = [o for o in ("MF", "BP", "CC", "DEEPLOC") if o in by_ont]
+    if not task_order:
         return []
 
-    # Optionally load all clusters from clusters.json for light-grey background context
-    bg_clusters_by_ont: dict[str, list[tuple[float, float]]] = {}
+    # Optionally load all GO clusters from `clusters.json` for subtle background context in Plot 1
+    bg_clusters: list[tuple[float, float, int]] = []
     cname = stats_dict.get("clustering_name")
     if clusterings_root is not None and cname:
         cjson = clusterings_root / cname / "clusters.json"
         if cjson.exists():
             try:
                 raw_c = json.loads(cjson.read_text(encoding="utf-8"))
-                for ont in ont_order:
+                for ont in ("MF", "BP", "CC"):
+                    if ont not in by_ont:
+                        continue
                     clist = raw_c.get("ontologies", {}).get(ont.lower(), {}).get("clusters", [])
-                    bg_clusters_by_ont[ont] = [
-                        (float(c["freq_mean"]), float(c["ia_mean"]))
-                        for c in clist
-                        if c.get("freq_mean") and c.get("ia_mean") is not None
-                    ]
+                    for c in clist:
+                        if c.get("freq_mean") and c.get("ia_mean") is not None:
+                            bg_clusters.append(
+                                (
+                                    float(c["freq_mean"]),
+                                    float(c["ia_mean"]),
+                                    int(c.get("n_terms", 30)),
+                                )
+                            )
             except (OSError, json.JSONDecodeError, KeyError):
                 pass
 
-    ont_labels = {
-        "MF": "Molecular Function (MF)",
-        "BP": "Biological Process (BP)",
-        "CC": "Cellular Component (CC)",
-        "ALL": "All Tasks (" + " + ".join(ont_order) + ")",
+    task_markers = {
+        "MF": "o",
+        "BP": "s",
+        "CC": "^",
+        "DEEPLOC": "D",
     }
-    ont_markers = {"MF": "o", "BP": "s", "CC": "^"}
-    row_keys = [*ont_order, "ALL"] if len(ont_order) >= 2 else list(ont_order)
+    task_display = {
+        "MF": "MF",
+        "BP": "BP",
+        "CC": "CC",
+        "DEEPLOC": "DeepLoc",
+    }
 
-    score_cols = [
-        ("OWA Score", "OWA Score (%)"),
-        ("CWA Score", "CWA Score (%)"),
-        ("Overall Score", "Overall Score (%)"),
-    ]
+    total_trained = sum(len(v) for v in by_ont.values())
+    cat_lo = min([15, *all_cat_counts])
+    cat_hi = max([48, *all_cat_counts])
+    # Scale marker areas cleanly by category count (slightly more compact when >80 clusters are plotted)
+    s_min, s_max = (45.0, 200.0) if total_trained > 80 else (72.0, 300.0)
+
+    def _cat_to_size(n_c: float) -> float:
+        if cat_hi <= cat_lo:
+            return 0.5 * (s_min + s_max)
+        frac = max(0.0, min(1.0, (float(n_c) - cat_lo) / (cat_hi - cat_lo)))
+        return s_min + frac * (s_max - s_min)
+
+    # Rich, high-contrast perceptually uniform colormap clipped away from pale white/yellow so
+    # outline-free markers (`edgecolors="none"`) remain crisp across the entire score spectrum.
+    base_cmap = plt.get_cmap("plasma")
+    cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
+        "plasma_rich", base_cmap(np.linspace(0.03, 0.88, 256))
+    )
+
     figs_dir = experiment_dir / "figures"
     figs_dir.mkdir(parents=True, exist_ok=True)
     generated: list[Path] = []
@@ -439,196 +510,257 @@ def generate_performance_ia_freq_plots(
         ("oof_validation_combined", "OOF Validation", "perf_ia_freq_oof.png"),
         ("test_ensemble", "Time-Split Test Ensemble", "perf_ia_freq_test.png"),
     ):
-        # Compute observed min/max score across all trained models & 3 score columns for this figure
-        all_obs_scores: list[float] = []
-        for ont in ont_order:
-            for t_info in by_ont[ont]:
-                m_dict = t_info.get(split_key) or {}
-                for metric_key, _ in score_cols:
-                    sv = m_dict.get(metric_key)
-                    if sv is not None and not (isinstance(sv, float) and np.isnan(sv)):
-                        all_obs_scores.append(100.0 * float(sv))
+        overall_vals: list[float] = []
+        cwa_vals_all: list[float] = []
+        owa_vals_all: list[float] = []
+        for ont in task_order:
+            for rec in by_ont[ont]:
+                m_dict = rec.get(split_key) or {}
+                ov = m_dict.get("Overall Score")
+                cw = m_dict.get("CWA Score")
+                ow = m_dict.get("OWA Score")
+                if ov is not None and not (isinstance(ov, float) and np.isnan(ov)):
+                    overall_vals.append(100.0 * float(ov))
+                if cw is not None and not (isinstance(cw, float) and np.isnan(cw)):
+                    cwa_vals_all.append(100.0 * float(cw))
+                if ow is not None and not (isinstance(ow, float) and np.isnan(ow)):
+                    owa_vals_all.append(100.0 * float(ow))
 
-        if all_obs_scores:
-            vmin = float(min(all_obs_scores))
-            vmax = float(max(all_obs_scores))
-            if vmax - vmin < 1e-3:
-                vmin = max(0.0, vmin - 1.0)
-                vmax = min(100.0, vmax + 1.0)
-        else:
-            vmin, vmax = 0.0, 100.0
+        if not overall_vals:
+            continue
 
-        n_rows = len(row_keys)
-        fig, axes = plt.subplots(
-            n_rows,
-            3,
-            figsize=(16.5, 4.6 * n_rows + 1.0),
-            dpi=160,
-            squeeze=False,
-        )
-        # Red = low (bad), Blue = high (good)
-        cmap = plt.get_cmap("RdBu")
+        vmin = float(min(overall_vals))
+        vmax = float(max(overall_vals))
+        if vmax - vmin < 1.0:
+            vmin = max(0.0, vmin - 2.0)
+            vmax = min(100.0, vmax + 2.0)
         norm = matplotlib.colors.Normalize(vmin=vmin, vmax=vmax)
+
+        fig = plt.figure(figsize=(15.2, 7.0), dpi=180, facecolor="white")
+        gs = fig.add_gridspec(1, 2, left=0.06, right=0.895, bottom=0.205, top=0.85, wspace=0.18)
+        ax1 = fig.add_subplot(gs[0, 0])
+        ax2 = fig.add_subplot(gs[0, 1])
+
+        for ax in (ax1, ax2):
+            ax.set_facecolor("#f4f6f9")
+            ax.grid(True, which="major", linestyle="-", linewidth=0.7, color="white", alpha=0.95, zorder=1)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.spines["left"].set_color("#cbd5e1")
+            ax.spines["bottom"].set_color("#cbd5e1")
+
+        # ---------------- PLOT 1: IA x Freq Landscape (Overall Score %) ----------------
+        if bg_clusters and total_trained < len(bg_clusters):
+            ax1.scatter(
+                [p[0] for p in bg_clusters],
+                [p[1] for p in bg_clusters],
+                s=[0.42 * _cat_to_size(p[2]) for p in bg_clusters],
+                color="#cbd5e1",
+                alpha=0.42,
+                edgecolors="none",
+                linewidths=0.0,
+                zorder=2,
+            )
+
         last_sc = None
+        marker_alpha = 0.86 if total_trained > 40 else 0.90
 
-        for r_idx, row_key in enumerate(row_keys):
-            is_all_row = row_key == "ALL"
-            if is_all_row:
-                trained_pairs = [
-                    (ont, t_info) for ont in ont_order for t_info in by_ont[ont]
-                ]
-                bg_pts = [p for ont in ont_order for p in bg_clusters_by_ont.get(ont, [])]
-            else:
-                trained_pairs = [(row_key, t_info) for t_info in by_ont[row_key]]
-                bg_pts = bg_clusters_by_ont.get(row_key, [])
+        for ont in task_order:
+            xs, ys, cs, ss = [], [], [], []
+            for rec in by_ont[ont]:
+                m_dict = rec.get(split_key) or {}
+                ov = m_dict.get("Overall Score")
+                if ov is None or (isinstance(ov, float) and np.isnan(ov)):
+                    continue
+                xs.append(rec["_freq_mean"])
+                ys.append(rec["_ia_mean"])
+                cs.append(100.0 * float(ov))
+                ss.append(_cat_to_size(rec["_n_cats"]))
+            if xs:
+                last_sc = ax1.scatter(
+                    xs,
+                    ys,
+                    c=cs,
+                    s=ss,
+                    cmap=cmap,
+                    norm=norm,
+                    marker=task_markers[ont],
+                    alpha=marker_alpha,
+                    edgecolors="none",
+                    linewidths=0.0,
+                    zorder=4 if ont != "DEEPLOC" else 5,
+                )
 
-            for c_idx, (metric_key, metric_title) in enumerate(score_cols):
-                ax = axes[r_idx, c_idx]
+        ax1.set_xscale("log")
+        ax1.grid(True, which="minor", axis="x", linestyle=":", linewidth=0.45, color="#e2e8f0", zorder=1)
+        ax1.set_xlabel("Cluster Mean Frequency in Swiss-Prot (log scale)", fontsize=10.5, fontweight="bold", labelpad=7)
+        ax1.set_ylabel("Cluster Mean Information Accretion (bits)", fontsize=10.5, fontweight="bold", labelpad=7)
+        mean_ov = float(np.mean(overall_vals))
+        ax1.set_title(
+            f"Freq × IA Landscape — Overall Score (mean = {mean_ov:.1f}%)",
+            fontsize=11.4,
+            fontweight="bold",
+            pad=10,
+        )
 
-                # Background untrained cluster centroids in light grey
-                if bg_pts:
-                    bg_x = [p[0] for p in bg_pts]
-                    bg_y = [p[1] for p in bg_pts]
-                    ax.scatter(
-                        bg_x,
-                        bg_y,
-                        s=32 if is_all_row else 38,
-                        color="#d1d5db",
-                        alpha=0.45 if is_all_row else 0.55,
-                        edgecolors="#9ca3af",
-                        linewidths=0.35,
+        # ---------------- PLOT 2: CWA Score vs OWA Score (Overall Score %) ----------------
+        if cwa_vals_all and owa_vals_all:
+            x_pad = max(3.5, 0.08 * (max(cwa_vals_all) - min(cwa_vals_all) + 1e-6))
+            y_pad = max(3.0, 0.08 * (max(owa_vals_all) - min(owa_vals_all) + 1e-6))
+            x_lo = max(0.0, min(cwa_vals_all) - x_pad)
+            x_hi = min(102.0, max(cwa_vals_all) + x_pad)
+            y_lo = max(0.0, min(owa_vals_all) - y_pad)
+            y_hi = min(102.0, max(owa_vals_all) + y_pad)
+            ax2.set_xlim(x_lo, x_hi)
+            ax2.set_ylim(y_lo, y_hi)
+
+            # Subtle iso-Overall lines: Overall = (CWA + OWA) / 2  =>  OWA = 2*Overall - CWA
+            xs_iso = np.linspace(x_lo, x_hi, 200)
+            for iso_ov in (40, 50, 60, 70, 80, 90):
+                ys_iso = 2.0 * iso_ov - xs_iso
+                mask = (ys_iso >= y_lo) & (ys_iso <= y_hi)
+                if np.count_nonzero(mask) >= 10:
+                    ax2.plot(
+                        xs_iso[mask],
+                        ys_iso[mask],
+                        linestyle="--",
+                        linewidth=0.8,
+                        color="#94a3b8",
+                        alpha=0.40,
+                        zorder=2,
+                    )
+                    valid_idxs = np.flatnonzero(mask)
+                    lbl_i = int(valid_idxs[min(len(valid_idxs) - 1, max(0, int(0.12 * len(valid_idxs))))])
+                    ax2.text(
+                        float(xs_iso[lbl_i]),
+                        float(ys_iso[lbl_i]),
+                        f" {iso_ov}% ",
+                        fontsize=7.3,
+                        color="#64748b",
+                        ha="center",
+                        va="center",
+                        bbox={"boxstyle": "round,pad=0.08", "facecolor": "#f4f6f9", "edgecolor": "none", "alpha": 0.88},
                         zorder=2,
                     )
 
-                scores_all_in_panel: list[float] = []
-                # Group by ontology so ALL row can use distinct markers per ontology
-                onts_in_row = ont_order if is_all_row else [row_key]
-                total_trained = len(trained_pairs)
-                annotate_here = (not is_all_row and total_trained <= 30) or (is_all_row and total_trained <= 24)
+        for ont in task_order:
+            xs, ys, cs, ss = [], [], [], []
+            for rec in by_ont[ont]:
+                m_dict = rec.get(split_key) or {}
+                cw = m_dict.get("CWA Score")
+                ow = m_dict.get("OWA Score")
+                ov = m_dict.get("Overall Score")
+                if any(v is None or (isinstance(v, float) and np.isnan(v)) for v in (cw, ow, ov)):
+                    continue
+                xs.append(100.0 * float(cw))
+                ys.append(100.0 * float(ow))
+                cs.append(100.0 * float(ov))
+                ss.append(_cat_to_size(rec["_n_cats"]))
+            if xs:
+                last_sc = ax2.scatter(
+                    xs,
+                    ys,
+                    c=cs,
+                    s=ss,
+                    cmap=cmap,
+                    norm=norm,
+                    marker=task_markers[ont],
+                    alpha=marker_alpha,
+                    edgecolors="none",
+                    linewidths=0.0,
+                    zorder=4 if ont != "DEEPLOC" else 5,
+                )
 
-                for ont in onts_in_row:
-                    xs_val, ys_val, scores_val, ids_val = [], [], [], []
-                    xs_na, ys_na, ids_na = [], [], []
-                    for o_item, t_info in trained_pairs:
-                        if o_item != ont:
-                            continue
-                        cm = t_info["cluster_metadata"]
-                        fx = float(cm["freq_mean"])
-                        iy = float(cm["ia_mean"])
-                        cid_short = str(t_info["cluster_id"]).split("_")[-1]
-                        m_dict = t_info.get(split_key) or {}
-                        sv = m_dict.get(metric_key)
-                        if sv is not None and not (isinstance(sv, float) and np.isnan(sv)):
-                            xs_val.append(fx)
-                            ys_val.append(iy)
-                            scores_val.append(100.0 * float(sv))
-                            ids_val.append(cid_short)
-                        else:
-                            xs_na.append(fx)
-                            ys_na.append(iy)
-                            ids_na.append(cid_short)
+        mean_cwa = float(np.mean(cwa_vals_all)) if cwa_vals_all else float("nan")
+        mean_owa = float(np.mean(owa_vals_all)) if owa_vals_all else float("nan")
+        ax2.set_xlabel("CWA Score (%)", fontsize=10.5, fontweight="bold", labelpad=7)
+        ax2.set_ylabel("OWA Score (%)", fontsize=10.5, fontweight="bold", labelpad=7)
+        ax2.set_title(
+            f"CWA vs. OWA Score (mean CWA = {mean_cwa:.1f}%, OWA = {mean_owa:.1f}%)",
+            fontsize=11.4,
+            fontweight="bold",
+            pad=10,
+        )
 
-                    scores_all_in_panel.extend(scores_val)
-                    marker_shape = ont_markers.get(ont, "o") if is_all_row else "o"
-
-                    if xs_val:
-                        last_sc = ax.scatter(
-                            xs_val,
-                            ys_val,
-                            c=scores_val,
-                            cmap=cmap,
-                            norm=norm,
-                            marker=marker_shape,
-                            s=125 if total_trained <= 20 else 80,
-                            edgecolors="#111827",
-                            linewidths=0.85,
-                            zorder=4,
-                            label=ont if (is_all_row and c_idx == 0) else None,
-                        )
-                        if annotate_here:
-                            for xi, yi, scv, cid_s in zip(xs_val, ys_val, scores_val, ids_val):
-                                lbl_txt = f"{ont}:{cid_s}\n{scv:.1f}%" if is_all_row else f"{cid_s}\n{scv:.1f}%"
-                                ax.annotate(
-                                    lbl_txt,
-                                    xy=(xi, yi),
-                                    xytext=(0, 7),
-                                    textcoords="offset points",
-                                    ha="center",
-                                    va="bottom",
-                                    fontsize=6.8 if total_trained <= 18 else 6.0,
-                                    fontweight="bold",
-                                    color="#111827",
-                                    bbox={
-                                        "boxstyle": "round,pad=0.14",
-                                        "facecolor": "white",
-                                        "edgecolor": "none",
-                                        "alpha": 0.72,
-                                    },
-                                    zorder=5,
-                                )
-
-                    if xs_na:
-                        ax.scatter(
-                            xs_na,
-                            ys_na,
-                            marker="X",
-                            s=90,
-                            color="#6b7280",
-                            edgecolors="#111827",
-                            linewidths=0.7,
-                            zorder=4,
-                        )
-                        if annotate_here:
-                            for xi, yi, cid_s in zip(xs_na, ys_na, ids_na):
-                                ax.annotate(
-                                    f"{cid_s}\nN/A",
-                                    xy=(xi, yi),
-                                    xytext=(0, 6),
-                                    textcoords="offset points",
-                                    ha="center",
-                                    va="bottom",
-                                    fontsize=6.3,
-                                    color="#4b5563",
-                                    zorder=5,
-                                )
-
-                ax.set_xscale("log")
-                if r_idx == n_rows - 1:
-                    ax.set_xlabel("Cluster Mean Frequency in Swiss-Prot (log scale)", fontsize=9.8)
-                if c_idx == 0:
-                    ax.set_ylabel(f"{ont_labels[row_key]}\nCluster Mean IA (bits)", fontsize=9.8, fontweight="bold")
-
-                mean_s = float(np.mean(scores_all_in_panel)) if scores_all_in_panel else float("nan")
-                sub_t = f"mean={mean_s:.1f}%" if not np.isnan(mean_s) else "mean=N/A"
-                if r_idx == 0:
-                    ax.set_title(f"{metric_title} ({row_key} {sub_t})", fontsize=11.0, fontweight="bold", pad=10)
-                else:
-                    ax.set_title(f"{row_key} — {metric_title} ({sub_t})", fontsize=10.2, fontweight="bold", pad=8)
-
-                if is_all_row and c_idx == 0:
-                    leg = ax.legend(loc="upper right", frameon=True, fontsize=8.0, title="Task")
-                    for lh in leg.legend_handles:
-                        lh.set_facecolor("#6b7280")
-
-                ax.grid(True, which="both", linestyle="--", linewidth=0.5, alpha=0.35, zorder=1)
-                ax.spines["top"].set_visible(False)
-                ax.spines["right"].set_visible(False)
-
+        # ---------------- SHARED COLORBAR & BOTTOM LEGENDS ----------------
         if last_sc is not None:
-            cbar_ax = fig.add_axes([0.925, 0.10, 0.016, 0.78])
+            cbar_ax = fig.add_axes([0.912, 0.205, 0.017, 0.645])
             cbar = fig.colorbar(last_sc, cax=cbar_ax)
-            cbar.set_label(f"Score (%) — observed [{vmin:.1f}%, {vmax:.1f}%]", fontsize=10.5, fontweight="bold")
+            cbar.outline.set_visible(False)
+            cbar.set_label(
+                f"Overall Score (%)  [{vmin:.1f}% – {vmax:.1f}%]",
+                fontsize=10.5,
+                fontweight="bold",
+                labelpad=8,
+            )
+
+        # Clean unified bottom strip with Task shapes + Category count bubble sizes (all outline-free!)
+        task_handles = [
+            plt.scatter(
+                [],
+                [],
+                marker=task_markers[ont],
+                s=115,
+                color="#475569",
+                edgecolors="none",
+                linewidths=0.0,
+                label=f"{task_display[ont]} ({len(by_ont[ont])})",
+            )
+            for ont in task_order
+        ]
+        ref_cats = sorted({int(min(all_cat_counts)), int(round(float(np.median(all_cat_counts)))), int(max(all_cat_counts))})
+        size_handles = [
+            plt.scatter(
+                [],
+                [],
+                marker="o",
+                s=_cat_to_size(rc),
+                color="#64748b",
+                alpha=0.75,
+                edgecolors="none",
+                linewidths=0.0,
+                label=f"{rc} cats",
+            )
+            for rc in ref_cats
+        ]
+
+        leg_tasks = fig.legend(
+            handles=task_handles,
+            loc="lower center",
+            bbox_to_anchor=(0.28, 0.018),
+            ncol=len(task_handles),
+            frameon=True,
+            facecolor="#f8fafc",
+            edgecolor="#e2e8f0",
+            fontsize=9.3,
+            title="Task (Shape)",
+            title_fontsize=9.3,
+        )
+        fig.add_artist(leg_tasks)
+        fig.legend(
+            handles=size_handles,
+            loc="lower center",
+            bbox_to_anchor=(0.68, 0.018),
+            ncol=len(size_handles),
+            frameon=True,
+            facecolor="#f8fafc",
+            edgecolor="#e2e8f0",
+            fontsize=9.3,
+            title="Cluster Size (Categories)",
+            title_fontsize=9.3,
+        )
 
         fig.suptitle(
-            f"Performance Map (IA x Freq) — {split_label}\n"
-            f"{stats_dict.get('experiment_name', experiment_dir.name)} ({cname or ''})",
-            fontsize=12.8,
+            f"Proteo-PRISM Performance Overview — {split_label} ({total_trained} trained models)\n"
+            f"{stats_dict.get('experiment_name', experiment_dir.name)}"
+            + (f"  |  {cname}" if cname else ""),
+            fontsize=12.6,
             fontweight="bold",
-            y=0.985,
+            y=0.965,
         )
-        fig.tight_layout(rect=[0.0, 0.0, 0.915, 0.935])
+
         out_path = figs_dir / fname
-        fig.savefig(out_path, dpi=160)
+        fig.savefig(out_path, dpi=180)
         plt.close(fig)
         generated.append(out_path)
 

@@ -112,13 +112,20 @@ def evaluate_predictions_filtered(
     go_sortings_ont: dict | None = None,
     is_deeploc: bool = False,
     min_positives: int = 5,
+    normalize_go: bool = True,
 ) -> dict:
     """
-    Normalize GO predictions on the full label set (if GO task), filter out columns
-    with fewer than `min_positives` positive examples exclusively for metric computation,
-    and compute the 6 official PDDB 2 metrics + Overall Score.
+    Optionally normalize GO predictions on the full label set (if GO task and `normalize_go=True`),
+    filter out columns with fewer than `min_positives` positive examples exclusively for metric
+    computation, and compute the 6 official PDDB 2 metrics + Overall Score.
     """
-    if not is_deeploc and parents_dict is not None and children_dict is not None and go_sortings_ont is not None:
+    if (
+        normalize_go
+        and not is_deeploc
+        and parents_dict is not None
+        and children_dict is not None
+        and go_sortings_ont is not None
+    ):
         y_pred_eval = calc_normalized_y_pred(
             y_pred, labels, parents_dict, children_dict, go_sortings_ont
         )

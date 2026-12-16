@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -43,12 +44,24 @@ if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
 from train_phase1_classifiers import (
+    _build_experiment_signature,
+    _resolve_active_splits,
+    find_matching_incomplete_experiment,
     is_cluster_completed_on_disk,
     run_phase1_experiment,
 )
+from train_phase2_classifiers import (
+    build_phase2_experiment_signature,
+    find_matching_incomplete_phase2_experiment,
+    run_phase2_experiment,
+)
+from proteo_prism.phase1_data import load_best_extra_features, resolve_ref_config_path
 
 DEFAULT_WORKER_TEMPLATE = (
     PROJECT_ROOT / "experiment_scripts" / "npad" / "phase1_ontology_worker.slurm"
+)
+DEFAULT_PHASE2_WORKER_TEMPLATE = (
+    PROJECT_ROOT / "experiment_scripts" / "npad" / "phase2_ontology_worker.slurm"
 )
 
 
@@ -87,6 +100,7 @@ class TaskSupervisorState:
 
 @dataclass
 class OrchestratorConfig:
+    phase: int = 1
     worker_template: Path = DEFAULT_WORKER_TEMPLATE
     partition: str = "gpu-8-v100"
     gpus_per_node: int = 1
@@ -107,6 +121,10 @@ class OrchestratorConfig:
     save_models: bool = True
     export_onnx: bool = False
     remove_joblib_after_onnx: bool = False
+    offload_cpu_steps: bool = False
+    cpu_runner_cpus: int = 8
+    cpu_runner_mem: str = "32G"
+    cpu_runner_time: str = "04:00:00"
     dry_run: bool = False
 
 
@@ -209,37 +227,48 @@ def inspect_experiment_progress(
     exp_cfg: dict,
     save_models: bool = True,
 ) -> dict[str, TaskProgress]:
-    """Inspect real on-disk cluster and split completion for every planned task."""
+    """Inspect real on-disk cluster/trial and split completion for every planned task (Phase 1 & Phase 2)."""
     val_metrics_dir = exp_dir / "validation_metrics"
     preds_dir = exp_dir / "predictions"
     models_dir = exp_dir / "models"
     runs_dir = exp_dir / "runs"
 
-    active_splits = [int(s) for s in exp_cfg["active_splits"]]
+    default_active_splits = [int(s) for s in exp_cfg["active_splits"]]
     planned_by_task: dict[str, list[dict]] = exp_cfg["planned_clusters_by_task"]
 
     progress: dict[str, TaskProgress] = {}
     for task_key in exp_cfg["planned_tasks"]:
         clusters = planned_by_task.get(task_key, [])
         c_total = len(clusters)
-        s_total = c_total * len(active_splits)
+        s_total = 0
         c_done = 0
         s_done = 0
         for c_info in clusters:
             cid = str(c_info["cluster_id"])
-            if is_cluster_completed_on_disk(
-                cluster_id=cid,
-                active_splits=active_splits,
-                val_metrics_dir=val_metrics_dir,
-                preds_dir=preds_dir,
-                models_dir=models_dir,
-                save_models=save_models,
-            ):
-                c_done += 1
-                s_done += len(active_splits)
+            item_splits = [int(s) for s in c_info.get("active_splits", default_active_splits)]
+            s_total += len(item_splits)
+            runs_rel = c_info.get("runs_rel_dir")
+            base_run_dir = (runs_dir / str(runs_rel)) if runs_rel else (runs_dir / cid)
+            rnd = int(c_info.get("round", 0) or 0)
+
+            if rnd in (1, 2) and c_info.get("summary_rel_path"):
+                is_item_done = (exp_dir / str(c_info["summary_rel_path"])).is_file()
             else:
-                for fold_k in active_splits:
-                    if (runs_dir / cid / f"split_{fold_k}" / "split_summary.json").is_file():
+                is_item_done = is_cluster_completed_on_disk(
+                    cluster_id=cid,
+                    active_splits=item_splits,
+                    val_metrics_dir=val_metrics_dir,
+                    preds_dir=preds_dir,
+                    models_dir=models_dir,
+                    save_models=save_models,
+                )
+
+            if is_item_done:
+                c_done += 1
+                s_done += len(item_splits)
+            else:
+                for fold_k in item_splits:
+                    if (base_run_dir / f"split_{fold_k}" / "split_summary.json").is_file():
                         s_done += 1
         progress[task_key] = TaskProgress(
             task=task_key,
@@ -493,23 +522,71 @@ def run_orchestrator_loop(
 
         if all_done:
             print("\n🎉 Todas as ontologias/tarefas planejadas foram concluídas no disco!")
+            exp_phase = int(exp_cfg.get("phase", cfg.phase))
+            train_script = (
+                "bin/train_phase2_classifiers.py"
+                if exp_phase == 2
+                else "bin/train_phase1_classifiers.py"
+            )
             if cfg.dry_run:
                 print(
-                    f"[dry-run] Executaria finalização: python -u bin/train_phase1_classifiers.py "
+                    f"[dry-run] Executaria finalização: python -u {train_script} "
                     f"--experiment-dir {exp_dir} --finalize-only"
+                    + (" --export-onnx" if cfg.export_onnx else "")
                 )
                 return True
-            print("📦 Executando finalização unificada (`--finalize-only`) no nó de login...", flush=True)
-            run_phase1_experiment(
-                data_dir=cfg.data_dir,
-                prepared_targets_root=cfg.prepared_targets_root,
-                experiment_dir=exp_dir,
-                finalize_only=True,
-                skip_download=True,
-                save_models=cfg.save_models,
-                export_onnx=cfg.export_onnx,
-                remove_joblib_after_onnx=cfg.remove_joblib_after_onnx,
-            )
+
+            if cfg.offload_cpu_steps:
+                print(
+                    "📦 Offloading finalização unificada (`--finalize-only`) para nó de CPU via `npad_cpu_runner.py`...",
+                    flush=True,
+                )
+                fin_cmd = [
+                    sys.executable,
+                    "-u",
+                    str(BIN_DIR / "npad_cpu_runner.py"),
+                    "--cpus",
+                    str(cfg.cpu_runner_cpus),
+                    "--mem",
+                    cfg.cpu_runner_mem,
+                    "--time",
+                    cfg.cpu_runner_time,
+                    "--job-name",
+                    f"pprism_fin_{exp_name[:18]}",
+                    "--wait",
+                    "--",
+                    sys.executable,
+                    "-u",
+                    str(PROJECT_ROOT / train_script),
+                    "--experiment-dir",
+                    str(exp_dir),
+                    "--data-dir",
+                    str(cfg.data_dir),
+                    "--prepared-targets-root",
+                    str(cfg.prepared_targets_root),
+                    "--finalize-only",
+                    "--skip-download",
+                ]
+                if not cfg.save_models:
+                    fin_cmd.append("--no-save-models")
+                if cfg.export_onnx:
+                    fin_cmd.append("--export-onnx")
+                if cfg.remove_joblib_after_onnx:
+                    fin_cmd.append("--remove-joblib-after-onnx")
+                subprocess.run(fin_cmd, cwd=str(PROJECT_ROOT), check=True)
+            else:
+                print("📦 Executando finalização unificada (`--finalize-only`) no nó local...", flush=True)
+                runner_fn = run_phase2_experiment if exp_phase == 2 else run_phase1_experiment
+                runner_fn(
+                    data_dir=cfg.data_dir,
+                    prepared_targets_root=cfg.prepared_targets_root,
+                    experiment_dir=exp_dir,
+                    finalize_only=True,
+                    skip_download=True,
+                    save_models=cfg.save_models,
+                    export_onnx=cfg.export_onnx,
+                    remove_joblib_after_onnx=cfg.remove_joblib_after_onnx,
+                )
             print("✅ Experimento finalizado com sucesso (stats.json, figuras e relatório prontos)!\n")
             return True
 
@@ -564,6 +641,9 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     # Experiment resolution / preparation options
+    parser.add_argument("--phase", type=int, choices=[1, 2], default=1, help="Training pipeline phase (1 = baseline representative classifiers, 2 = multi-round hyperparameter optimization)")
+    parser.add_argument("--n-rounds", type=int, choices=[1, 2, 3], default=3, help="[Phase 2] Number of rounds to execute (full all-splits training only runs when --n-rounds 3)")
+    parser.add_argument("--n-random-configs", type=int, default=32, help="[Phase 2] Number of random hyperparameter configurations in Round 1 (Round 2 uses n_random_configs // 2)")
     parser.add_argument("--experiment-dir", type=Path, default=None, help="Existing (or named) experiment directory to resume/supervise")
     parser.add_argument("--fresh", action="store_true", default=False, help="Force creating a brand-new experiment instead of auto-resuming an incomplete matching one")
     parser.add_argument("--skip-prepare", action="store_true", default=False, help="Skip `--prepare-only` when `--experiment-dir` already contains `experiment_config.json`")
@@ -592,7 +672,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--remove-joblib-after-onnx", action="store_true", default=False)
 
     # Slurm scheduling & retry options
-    parser.add_argument("--worker-template", type=Path, default=DEFAULT_WORKER_TEMPLATE)
+    parser.add_argument("--worker-template", type=Path, default=None, help="Path to ontology GPU worker .slurm script (auto-selected from --phase when omitted)")
+    parser.add_argument("--offload-cpu-steps", action="store_true", default=False, help="Offload heavy CPU steps (--prepare-only and --finalize-only / ONNX export) to the least-used NPAD CPU partition via npad_cpu_runner.py")
+    parser.add_argument("--cpu-runner-cpus", type=int, default=8, help="CPUs requested when --offload-cpu-steps is enabled")
+    parser.add_argument("--cpu-runner-mem", type=str, default="32G", help="Memory requested when --offload-cpu-steps is enabled")
+    parser.add_argument("--cpu-runner-time", type=str, default="04:00:00", help="Walltime requested when --offload-cpu-steps is enabled")
     parser.add_argument("--partition", type=str, default="gpu-8-v100")
     parser.add_argument("--gpus-per-node", type=int, default=1)
     parser.add_argument("--cpus-per-task", type=int, default=10)
@@ -612,13 +696,206 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _resolve_or_create_exp_dir_for_cpu_offload(args: argparse.Namespace) -> Path:
+    """Lightweight login-node lookup/creation of `<exp_dir>` before offloading `--prepare-only` to a CPU node."""
+    if args.experiment_dir is not None:
+        return args.experiment_dir.resolve()
+
+    exp_root = PROJECT_ROOT / "outputs" / "experiments"
+    exp_root.mkdir(parents=True, exist_ok=True)
+    extra_opt = [] if args.no_extra_features else args.extra_features
+    if extra_opt is None:
+        default_ef = load_best_extra_features(
+            resolve_ref_config_path(args.data_dir, "best_extra_features.json")
+        )
+        extra_by_task = {t: list(default_ef.get(t, [])) for t in args.planned_tasks}
+    else:
+        clean_ef = [str(f).strip() for f in extra_opt if str(f).strip()]
+        extra_by_task = {t: list(clean_ef) for t in args.planned_tasks}
+
+    active_sp = _resolve_active_splits(args.n_splits, args.splits_mode, args.active_splits)
+    if not args.fresh:
+        if args.phase == 2:
+            sig = build_phase2_experiment_signature(
+                n_rounds=args.n_rounds,
+                n_random_configs=args.n_random_configs,
+                plm_tag=args.plm_tag,
+                plm_model=args.plm_model,
+                test_perc=args.test_perc,
+                n_splits_param=args.n_splits,
+                opt_active_splits=active_sp,
+                min_proteins=args.min_proteins,
+                min_cluster_size=args.min_cluster_size,
+                max_cluster_size=args.max_cluster_size,
+                explicit_split_dir=None,
+                explicit_clustering_dir=None,
+                rep_perc=args.rep_perc,
+                significant_k=args.significant_k,
+                min_eval_positives=args.min_eval_positives,
+                nan_to_info_ratio=args.nan_to_info_ratio,
+                seed=args.seed,
+                extra_by_task=extra_by_task,
+            )
+            found = find_matching_incomplete_phase2_experiment(exp_root, sig, args.planned_tasks)
+        else:
+            sig = _build_experiment_signature(
+                plm_tag=args.plm_tag,
+                plm_model=args.plm_model,
+                test_perc=args.test_perc,
+                n_splits_param=args.n_splits,
+                active_splits=active_sp,
+                min_proteins=args.min_proteins,
+                min_cluster_size=args.min_cluster_size,
+                max_cluster_size=args.max_cluster_size,
+                explicit_split_dir=None,
+                explicit_clustering_dir=None,
+                rep_perc=args.rep_perc,
+                significant_k=args.significant_k,
+                min_eval_positives=args.min_eval_positives,
+                nan_to_info_ratio=args.nan_to_info_ratio,
+                seed=args.seed,
+                extra_by_task=extra_by_task,
+            )
+            found = find_matching_incomplete_experiment(exp_root, sig, args.planned_tasks)
+        if found is not None:
+            return found
+
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    return exp_root / f"{stamp}_{args.experiment_type}"
+
+
 def main() -> None:
     args = parse_args()
+    phase = int(args.phase)
+    if args.experiment_dir is not None and (args.experiment_dir / "experiment_config.json").is_file():
+        saved = json.loads((args.experiment_dir / "experiment_config.json").read_text(encoding="utf-8"))
+        phase = int(saved.get("phase", phase))
 
-    # Step 1: Prepare or resume shared experiment workspace on the login node
+    worker_tpl = args.worker_template or (
+        DEFAULT_PHASE2_WORKER_TEMPLATE if phase == 2 else DEFAULT_WORKER_TEMPLATE
+    )
+
+    # Step 1: Prepare or resume shared experiment workspace (either locally or offloaded to an NPAD CPU node)
     if args.experiment_dir is not None and args.skip_prepare and (args.experiment_dir / "experiment_config.json").is_file():
         exp_dir = args.experiment_dir.resolve()
         print(f"[skip-prepare] Using prepared experiment workspace: {exp_dir}", flush=True)
+    elif args.offload_cpu_steps and not args.dry_run:
+        exp_dir = _resolve_or_create_exp_dir_for_cpu_offload(args)
+        if (exp_dir / "experiment_config.json").is_file():
+            print(f"[prepare-resume] Found existing prepared workspace: {exp_dir}", flush=True)
+        else:
+            train_script = "bin/train_phase2_classifiers.py" if phase == 2 else "bin/train_phase1_classifiers.py"
+            print(f"📦 Offloading `--prepare-only` ({exp_dir.name}) para nó de CPU via `npad_cpu_runner.py`...", flush=True)
+            prep_cmd = [
+                sys.executable,
+                "-u",
+                str(BIN_DIR / "npad_cpu_runner.py"),
+                "--cpus",
+                str(args.cpu_runner_cpus),
+                "--mem",
+                args.cpu_runner_mem,
+                "--time",
+                args.cpu_runner_time,
+                "--job-name",
+                f"pprism_prep_{exp_dir.name[:16]}",
+                "--wait",
+                "--",
+                sys.executable,
+                "-u",
+                str(PROJECT_ROOT / train_script),
+                "--experiment-dir",
+                str(exp_dir),
+                "--data-dir",
+                str(args.data_dir),
+                "--prepared-targets-root",
+                str(args.prepared_targets_root),
+                "--tasks",
+                *args.planned_tasks,
+                "--planned-tasks",
+                *args.planned_tasks,
+                "--test-perc",
+                str(args.test_perc),
+                "--n-splits",
+                str(args.n_splits),
+                "--min-proteins",
+                str(args.min_proteins),
+                "--min-cluster-size",
+                str(args.min_cluster_size),
+                "--max-cluster-size",
+                str(args.max_cluster_size),
+                "--rep-perc",
+                str(args.rep_perc),
+                "--plm-tag",
+                args.plm_tag,
+                "--plm-model",
+                args.plm_model,
+                "--experiment-type",
+                args.experiment_type,
+                "--nan-to-info-ratio",
+                str(args.nan_to_info_ratio),
+                "--min-eval-positives",
+                str(args.min_eval_positives),
+                "--seed",
+                str(args.seed),
+                "--prepare-only",
+                "--skip-download",
+            ]
+            if args.significant_k is not None:
+                prep_cmd.extend(["--significant-k", str(args.significant_k)])
+            if phase == 2:
+                prep_cmd.extend(
+                    [
+                        "--n-rounds",
+                        str(args.n_rounds),
+                        "--n-random-configs",
+                        str(args.n_random_configs),
+                        "--opt-splits-mode",
+                        args.splits_mode,
+                    ]
+                )
+                if args.active_splits is not None:
+                    prep_cmd.extend(["--opt-active-splits", *[str(s) for s in args.active_splits]])
+            else:
+                prep_cmd.extend(["--splits-mode", args.splits_mode])
+                if args.active_splits is not None:
+                    prep_cmd.extend(["--active-splits", *[str(s) for s in args.active_splits]])
+            if args.no_extra_features:
+                prep_cmd.append("--no-extra-features")
+            elif args.extra_features is not None:
+                prep_cmd.extend(["--extra-features", *args.extra_features])
+            if args.no_save_models:
+                prep_cmd.append("--no-save-models")
+
+            subprocess.run(prep_cmd, cwd=str(PROJECT_ROOT), check=True)
+    elif phase == 2:
+        exp_dir, _ = run_phase2_experiment(
+            data_dir=args.data_dir,
+            prepared_targets_root=args.prepared_targets_root,
+            n_rounds=args.n_rounds,
+            n_random_configs=args.n_random_configs,
+            test_perc=args.test_perc,
+            n_splits_param=args.n_splits,
+            min_proteins=args.min_proteins,
+            min_cluster_size=args.min_cluster_size,
+            max_cluster_size=args.max_cluster_size,
+            tasks=args.planned_tasks,
+            planned_tasks=args.planned_tasks,
+            rep_perc=args.rep_perc,
+            significant_k=args.significant_k,
+            opt_splits_mode=args.splits_mode,
+            explicit_opt_splits=args.active_splits,
+            plm_tag=args.plm_tag,
+            plm_model=args.plm_model,
+            extra_features=[] if args.no_extra_features else args.extra_features,
+            experiment_type=args.experiment_type,
+            experiment_dir=args.experiment_dir,
+            resume=not args.fresh,
+            prepare_only=True,
+            min_eval_positives=args.min_eval_positives,
+            nan_to_info_ratio=args.nan_to_info_ratio,
+            save_models=not args.no_save_models,
+            seed=args.seed,
+        )
     else:
         exp_dir, _ = run_phase1_experiment(
             data_dir=args.data_dir,
@@ -649,7 +926,8 @@ def main() -> None:
 
     extra_excl = [n.strip() for n in args.exclude_nodes.split(",") if n.strip()]
     cfg = OrchestratorConfig(
-        worker_template=args.worker_template,
+        phase=phase,
+        worker_template=worker_tpl,
         partition=args.partition,
         gpus_per_node=args.gpus_per_node,
         cpus_per_task=args.cpus_per_task,
@@ -669,6 +947,10 @@ def main() -> None:
         save_models=not args.no_save_models,
         export_onnx=args.export_onnx,
         remove_joblib_after_onnx=args.remove_joblib_after_onnx,
+        offload_cpu_steps=args.offload_cpu_steps,
+        cpu_runner_cpus=args.cpu_runner_cpus,
+        cpu_runner_mem=args.cpu_runner_mem,
+        cpu_runner_time=args.cpu_runner_time,
         dry_run=args.dry_run,
     )
 

@@ -374,6 +374,7 @@ def _build_experiment_signature(
     extra_by_task: dict[str, list[str]],
 ) -> dict:
     return {
+        "phase": 1,
         "plm_tag": plm_tag,
         "plm_model": plm_model,
         "test_perc": round(float(test_perc), 6),
@@ -400,6 +401,8 @@ def _signatures_compatible(
 ) -> bool:
     saved_sig = saved_cfg.get("signature")
     if not isinstance(saved_sig, dict):
+        return False
+    if int(saved_sig.get("phase", 1)) != int(candidate_sig.get("phase", 1)):
         return False
     saved_planned = [str(t).upper() for t in saved_cfg.get("planned_tasks", [])]
     if not set(requested_tasks).issubset(set(saved_planned)):
@@ -1029,6 +1032,31 @@ def run_phase1_experiment(
             else {}
         )
 
+        clusters_json_data = json.loads((clustering_dir / "clusters.json").read_text(encoding="utf-8"))
+        cluster_entry_lookup: dict[str, dict] = {}
+        for ont_k, ont_v in clusters_json_data.get("ontologies", {}).items():
+            for c_obj in ont_v.get("clusters", []):
+                cluster_entry_lookup[str(c_obj["cluster_id"])] = c_obj
+        folds_manifest = feat_manifest.get("folds", {})
+
+        def _estimate_go_valid_by_split(cid_k: str) -> tuple[dict[str, float], float]:
+            c_obj = cluster_entry_lookup.get(cid_k, {})
+            all_nan_map = c_obj.get("all_nan_y_with_cond_pct") or c_obj.get("all_nan_y_pct") or {}
+            by_sp: dict[str, float] = {}
+            for fk in range(n_splits):
+                valid_sum = 0.0
+                for jk in range(n_splits):
+                    if jk == fk:
+                        continue
+                    v_rows_j = float(folds_manifest.get(f"fold_{jk}", {}).get("val_rows", 0))
+                    nan_pct_j = float(all_nan_map.get(f"split_{jk}", 0.0))
+                    valid_sum += v_rows_j * max(0.0, 1.0 - nan_pct_j / 100.0)
+                if valid_sum <= 0:
+                    valid_sum = float(c_obj.get("n_proteins", 1000))
+                by_sp[str(fk)] = round(valid_sum, 1)
+            mean_v = round(sum(by_sp.values()) / max(1, len(by_sp)), 1)
+            return by_sp, mean_v
+
         # Build full multi-task plan across ALL `planned_tasks_list` + filtered `task_runs` for THIS worker
         all_task_runs_by_task: dict[str, list[tuple[str, str, Path, bool, int]]] = {}
         planned_for_tracker: dict[str, list[dict]] = {}
@@ -1042,6 +1070,7 @@ def run_phase1_experiment(
                     meta_c = json.loads((t_dir / "meta.json").read_text(encoding="utf-8"))
                     n_terms_c = int(meta_c["n_terms"])
                     group_key = t_upper if len(cids) == 1 else f"{t_upper}:{cid}"
+                    vp_map, vp_mean = _estimate_go_valid_by_split(cid)
                     all_task_runs_by_task[t_upper].append(
                         (group_key, t_upper, t_dir, False, n_terms_c)
                     )
@@ -1051,11 +1080,18 @@ def run_phase1_experiment(
                             "group_key": group_key,
                             "n_terms": n_terms_c,
                             "target_dir": str(t_dir),
+                            "valid_proteins_by_split": vp_map,
+                            "mean_valid_proteins": vp_mean,
                         }
                     )
             elif t_upper == "DEEPLOC":
                 meta_dl = json.loads((dl_targets_dir / "meta.json").read_text(encoding="utf-8"))
                 n_cats_dl = int(meta_dl["n_terms"])
+                dl_vp_map = {
+                    str(fk): float(folds_manifest.get(f"fold_{fk}", {}).get("deeploc_train_rows", 24000))
+                    for fk in range(n_splits)
+                }
+                dl_vp_mean = round(sum(dl_vp_map.values()) / max(1, len(dl_vp_map)), 1)
                 all_task_runs_by_task["DEEPLOC"].append(
                     ("DEEPLOC", "DEEPLOC", dl_targets_dir, True, n_cats_dl)
                 )
@@ -1065,6 +1101,8 @@ def run_phase1_experiment(
                         "group_key": "DEEPLOC",
                         "n_terms": n_cats_dl,
                         "target_dir": str(dl_targets_dir),
+                        "valid_proteins_by_split": dl_vp_map,
+                        "mean_valid_proteins": dl_vp_mean,
                     }
                 )
 

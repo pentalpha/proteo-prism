@@ -168,6 +168,22 @@ def run_split_worker_unbuffered(
     return ret
 
 
+SKETCH_FACTOR_DEFAULT = 0.2
+
+
+def compute_model_duration_weight(
+    n_valid_proteins: float | int,
+    n_categories: int,
+    sketch_factor: float = SKETCH_FACTOR_DEFAULT,
+) -> float:
+    """
+    Compute the expected duration weight of a single Py-Boost GBDT split model:
+        weight = n_valid_proteins * (n_categories * 0.2)
+    accounting for both sample size (non-all-NaN proteins) and multi-output sketching (0.2).
+    """
+    return max(1e-6, float(n_valid_proteins) * (float(n_categories) * float(sketch_factor)))
+
+
 class OverallProgressTracker:
     """
     Tracks category-weighted training progress across all scheduled tasks, clusters,
@@ -196,13 +212,31 @@ class OverallProgressTracker:
         self.started_monotonic = time.monotonic()
         self.started_dt = datetime.now()
 
-        # Build per-task plan
+        # Build per-task plan supporting both Phase 1 (1 item = 1 cluster) and Phase 2
+        # (1 item = 1 trial or Round 3 cluster, optionally with item-specific `active_splits`,
+        # `runs_rel_dir`, `summary_rel_path`, and `valid_proteins_by_split` / `mean_valid_proteins`).
         self.tasks_order = list(planned_tasks.keys())
         self.task_state: dict[str, dict] = {}
         for task_key, cluster_list in planned_tasks.items():
-            planned_cats = sum(int(c["n_terms"]) for c in cluster_list)
-            planned_models = len(cluster_list) * self.n_splits_per_cluster
-            planned_cat_units = planned_cats * self.n_splits_per_cluster
+            planned_cats = 0
+            planned_models = 0
+            planned_cat_units = 0
+            planned_weight = 0.0
+            for c in cluster_list:
+                n_terms_c = int(c["n_terms"])
+                item_splits = [int(s) for s in c.get("active_splits", self.active_splits)]
+                s_cnt = max(1, len(item_splits))
+                count_in_cats = bool(c.get("count_in_categories", True))
+                if count_in_cats:
+                    planned_cats += n_terms_c
+                planned_models += s_cnt
+                planned_cat_units += n_terms_c * s_cnt
+                vp_by_split = c.get("valid_proteins_by_split") or {}
+                mean_vp = float(c.get("mean_valid_proteins", 1.0) or 1.0)
+                for fk in item_splits:
+                    vp_k = float(vp_by_split.get(str(fk), vp_by_split.get(fk, mean_vp)))
+                    planned_weight += compute_model_duration_weight(vp_k, n_terms_c)
+
             self.task_state[task_key] = {
                 "task": task_key,
                 "n_clusters_planned": len(cluster_list),
@@ -212,6 +246,8 @@ class OverallProgressTracker:
                 "effective_categories_trained": 0.0,
                 "cat_split_units_planned": planned_cat_units,
                 "cat_split_units_done": 0,
+                "duration_weight_planned": round(planned_weight, 3),
+                "duration_weight_done": 0.0,
                 "n_models_planned": planned_models,
                 "n_models_done": 0,
                 "elapsed_fit_sec": 0.0,
@@ -225,6 +261,9 @@ class OverallProgressTracker:
         )
         self.total_cat_units_planned = sum(
             t["cat_split_units_planned"] for t in self.task_state.values()
+        )
+        self.total_weight_planned = sum(
+            float(t["duration_weight_planned"]) for t in self.task_state.values()
         )
         self.total_models_planned = sum(
             t["n_models_planned"] for t in self.task_state.values()
@@ -249,6 +288,7 @@ class OverallProgressTracker:
         fit_time_sec: float,
         cluster_completed: bool = False,
         oof_overall_score: float | None = None,
+        n_valid_proteins: float | int = 1.0,
     ) -> dict:
         self.current_task = task_key
         st = self.task_state[task_key]
@@ -257,6 +297,10 @@ class OverallProgressTracker:
         st["status"] = "in_progress"
         st["n_models_done"] += 1
         st["cat_split_units_done"] += int(n_categories)
+        st["duration_weight_done"] = round(
+            float(st["duration_weight_done"]) + compute_model_duration_weight(n_valid_proteins, n_categories),
+            3,
+        )
         st["effective_categories_trained"] = round(
             st["cat_split_units_done"] / self.n_splits_per_cluster, 2
         )
@@ -302,6 +346,8 @@ class OverallProgressTracker:
             st = self.task_state[task_key]
             models_done = 0
             cat_units_done = 0
+            weight_done = 0.0
+            eff_cats_accum = 0.0
             clusters_completed = 0
             cats_fully_completed = 0
             fit_sec_total = 0.0
@@ -311,28 +357,50 @@ class OverallProgressTracker:
             for c_info in cluster_list:
                 cid = str(c_info["cluster_id"])
                 n_terms = int(c_info["n_terms"])
+                item_splits = [int(s) for s in c_info.get("active_splits", self.active_splits)]
+                s_cnt = max(1, len(item_splits))
+                count_in_cats = bool(c_info.get("count_in_categories", True))
+                runs_rel = c_info.get("runs_rel_dir")
+                base_run_dir = (runs_dir / runs_rel) if runs_rel else (runs_dir / cid)
+                vp_by_split = c_info.get("valid_proteins_by_split") or {}
+                mean_vp = float(c_info.get("mean_valid_proteins", 1.0) or 1.0)
+
                 splits_done_for_cluster = 0
-                for fold_k in self.active_splits:
-                    sp_path = runs_dir / cid / f"split_{fold_k}" / "split_summary.json"
+                for fold_k in item_splits:
+                    sp_path = base_run_dir / f"split_{fold_k}" / "split_summary.json"
+                    expected_vp = float(vp_by_split.get(str(fold_k), vp_by_split.get(fold_k, mean_vp)))
                     if sp_path.is_file():
                         try:
                             sp_data = json.loads(sp_path.read_text(encoding="utf-8"))
                             fit_sec_total += float(sp_data.get("fit_time_sec", 0.0) or 0.0)
                             models_done += 1
                             cat_units_done += n_terms
+                            if count_in_cats:
+                                eff_cats_accum += n_terms / s_cnt
+                            weight_done += compute_model_duration_weight(expected_vp, n_terms)
                             splits_done_for_cluster += 1
                         except Exception:
                             pass
 
-                cs_path = val_metrics_dir / f"{cid}_cluster_summary.json"
+                summary_rel = c_info.get("summary_rel_path")
+                cs_path = (
+                    (val_metrics_dir.parent / summary_rel)
+                    if summary_rel
+                    else (val_metrics_dir / f"{cid}_cluster_summary.json")
+                )
                 is_cluster_done = False
                 if cs_path.is_file():
                     try:
                         cs_data = json.loads(cs_path.read_text(encoding="utf-8"))
-                        t_stats = cs_data.get("task_stats", {})
-                        if t_stats.get("active_splits") == self.active_splits:
+                        t_stats = cs_data.get("task_stats", cs_data)
+                        rec_splits = t_stats.get("active_splits")
+                        if rec_splits is None or list(rec_splits) == item_splits:
                             is_cluster_done = True
-                            oof_m = t_stats.get("oof_validation_combined") or {}
+                            oof_m = (
+                                t_stats.get("oof_validation_combined")
+                                or t_stats.get("oof_validation")
+                                or {}
+                            )
                             oof_ov = oof_m.get("Overall Score")
                             comp_ts = str(cs_data.get("completed_at", ""))
                             if oof_ov is not None and comp_ts >= latest_completed_ts:
@@ -340,18 +408,18 @@ class OverallProgressTracker:
                                 latest_oof = round(float(oof_ov), 6)
                     except Exception:
                         pass
-                elif splits_done_for_cluster >= self.n_splits_per_cluster:
+                elif splits_done_for_cluster >= s_cnt:
                     is_cluster_done = True
 
                 if is_cluster_done:
                     clusters_completed += 1
-                    cats_fully_completed += n_terms
+                    if count_in_cats:
+                        cats_fully_completed += n_terms
 
             st["n_models_done"] = models_done
             st["cat_split_units_done"] = cat_units_done
-            st["effective_categories_trained"] = round(
-                cat_units_done / self.n_splits_per_cluster, 2
-            )
+            st["duration_weight_done"] = round(weight_done, 3)
+            st["effective_categories_trained"] = round(eff_cats_accum, 2)
             st["n_clusters_completed"] = clusters_completed
             st["n_categories_fully_completed"] = cats_fully_completed
             st["elapsed_fit_sec"] = round(fit_sec_total, 2)
@@ -393,25 +461,28 @@ class OverallProgressTracker:
         elapsed_wall_sec = max(local_wall_sec, total_fit_sec)
 
         done_cat_units = sum(t["cat_split_units_done"] for t in self.task_state.values())
+        done_weight = sum(float(t["duration_weight_done"]) for t in self.task_state.values())
         done_models = sum(t["n_models_done"] for t in self.task_state.values())
-        eff_cats_done = round(done_cat_units / self.n_splits_per_cluster, 2)
+        eff_cats_done = round(
+            sum(float(t["effective_categories_trained"]) for t in self.task_state.values()), 2
+        )
         full_cats_done = sum(t["n_categories_fully_completed"] for t in self.task_state.values())
 
         overall_pct = (
-            100.0 * done_cat_units / self.total_cat_units_planned
-            if self.total_cat_units_planned > 0
+            100.0 * done_weight / self.total_weight_planned
+            if self.total_weight_planned > 0
             else 100.0
         )
 
-        # Global empirical throughput (wall seconds per category-split unit)
-        global_sec_per_unit = (
-            elapsed_wall_sec / done_cat_units if done_cat_units > 0 else None
+        # Global empirical throughput using `weight = n_valid_proteins * (n_categories * 0.2)`
+        global_sec_per_weight = (
+            elapsed_wall_sec / done_weight if done_weight > 0 else None
         )
-        rem_cat_units_total = max(0, self.total_cat_units_planned - done_cat_units)
-        if rem_cat_units_total == 0:
+        rem_weight_total = max(0.0, self.total_weight_planned - done_weight)
+        if rem_weight_total <= 1e-6 or done_models >= self.total_models_planned:
             overall_eta_sec: float | None = 0.0
-        elif global_sec_per_unit is not None:
-            overall_eta_sec = rem_cat_units_total * global_sec_per_unit
+        elif global_sec_per_weight is not None:
+            overall_eta_sec = rem_weight_total * global_sec_per_weight
         else:
             overall_eta_sec = None
 
@@ -421,26 +492,26 @@ class OverallProgressTracker:
             else None
         )
 
-        # Current task progress & ETA
+        # Current task progress & ETA (duration-weighted)
         cur_task_payload: dict | None = None
         if self.current_task is not None and self.current_task in self.task_state:
             ct = self.task_state[self.current_task]
-            ct_done_units = ct["cat_split_units_done"]
-            ct_total_units = ct["cat_split_units_planned"]
-            ct_rem_units = max(0, ct_total_units - ct_done_units)
-            ct_pct = 100.0 * ct_done_units / ct_total_units if ct_total_units > 0 else 100.0
+            ct_done_w = float(ct["duration_weight_done"])
+            ct_total_w = float(ct["duration_weight_planned"])
+            ct_rem_w = max(0.0, ct_total_w - ct_done_w)
+            ct_pct = 100.0 * ct_done_w / ct_total_w if ct_total_w > 0 else 100.0
             ct_local_wall = (
                 max(0.0, now_mono - ct["started_monotonic"])
                 if ct["started_monotonic"] is not None
                 else 0.0
             )
             ct_elapsed_wall = max(ct_local_wall, float(ct["elapsed_fit_sec"]))
-            if ct_rem_units == 0:
+            if ct_rem_w <= 1e-6 or ct["n_models_done"] >= ct["n_models_planned"]:
                 ct_eta_sec: float | None = 0.0
-            elif ct_done_units > 0:
-                ct_eta_sec = ct_rem_units * (ct_elapsed_wall / ct_done_units)
-            elif global_sec_per_unit is not None:
-                ct_eta_sec = ct_rem_units * global_sec_per_unit
+            elif ct_done_w > 0:
+                ct_eta_sec = ct_rem_w * (ct_elapsed_wall / ct_done_w)
+            elif global_sec_per_weight is not None:
+                ct_eta_sec = ct_rem_w * global_sec_per_weight
             else:
                 ct_eta_sec = None
 
@@ -475,6 +546,8 @@ class OverallProgressTracker:
                 "n_categories_planned": self.total_categories_planned,
                 "cat_split_units_done": done_cat_units,
                 "cat_split_units_planned": self.total_cat_units_planned,
+                "duration_weight_done": round(done_weight, 3),
+                "duration_weight_planned": round(self.total_weight_planned, 3),
                 "n_models_done": done_models,
                 "n_models_planned": self.total_models_planned,
                 "elapsed_sec": round(elapsed_wall_sec, 1),
@@ -579,10 +652,16 @@ class OverallProgressTracker:
 
         for yp, t_name in zip(y_pos, t_names):
             st = tasks[t_name]
+            w_tot = float(st.get("duration_weight_planned", 0.0) or 0.0)
+            w_done = float(st.get("duration_weight_done", 0.0) or 0.0)
             t_pct = (
-                100.0 * st["cat_split_units_done"] / st["cat_split_units_planned"]
-                if st["cat_split_units_planned"] > 0
-                else 100.0
+                100.0 * w_done / w_tot
+                if w_tot > 0
+                else (
+                    100.0 * st["cat_split_units_done"] / st["cat_split_units_planned"]
+                    if st["cat_split_units_planned"] > 0
+                    else 100.0
+                )
             )
             if t_pct > 0:
                 ax_tk.barh(
@@ -615,7 +694,7 @@ class OverallProgressTracker:
         ax_tk.set_yticks(y_pos)
         ax_tk.set_yticklabels(t_names, fontsize=9.8, fontweight="bold")
         ax_tk.set_xlim(0, 100)
-        ax_tk.set_xlabel("Category-Weighted Task Completion (%)", fontsize=9.2, fontweight="bold")
+        ax_tk.set_xlabel("Duration-Weighted Task Completion (%)", fontsize=9.2, fontweight="bold")
         ax_tk.set_title("Per-Task Breakdown (Active Splits: " + ", ".join(map(str, self.active_splits)) + ")", loc="left", fontsize=9.8, fontweight="bold")
         ax_tk.spines["top"].set_visible(False)
         ax_tk.spines["right"].set_visible(False)
@@ -668,10 +747,16 @@ class OverallProgressTracker:
 
         lines.extend(["", "=== PER-TASK BREAKDOWN ==="])
         for t_name, st in snap["tasks"].items():
+            w_tot = float(st.get("duration_weight_planned", 0.0) or 0.0)
+            w_done = float(st.get("duration_weight_done", 0.0) or 0.0)
             t_pct = (
-                100.0 * st["cat_split_units_done"] / st["cat_split_units_planned"]
-                if st["cat_split_units_planned"] > 0
-                else 100.0
+                100.0 * w_done / w_tot
+                if w_tot > 0
+                else (
+                    100.0 * st["cat_split_units_done"] / st["cat_split_units_planned"]
+                    if st["cat_split_units_planned"] > 0
+                    else 100.0
+                )
             )
             oof_note = (
                 f" | Latest OOF={100 * st['latest_oof_overall']:.2f}%"
