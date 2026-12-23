@@ -95,6 +95,8 @@ class TaskSupervisorState:
     fast_fail_streak: int = 0
     total_submissions: int = 0
     next_eligible_submit_ts: float = 0.0
+    normal_eligible_submit_ts: float = 0.0
+    last_fail_ts: float | None = None
     halted_reason: str | None = None
 
 
@@ -106,13 +108,15 @@ class OrchestratorConfig:
     gpus_per_node: int = 1
     cpus_per_task: int = 10
     mem: str = "42G"
-    time_limit: str = "10:00:00"
+    time_limit: str = "06:00:00"
     check_interval_sec: int = 60
     fast_fail_threshold_sec: int = 120
     retry_cooldown_sec: int = 120
     max_cooldown_sec: int = 600
+    busy_running_threshold: int = 2
+    busy_retry_cooldown_sec: int = 7200
     max_fast_fails_per_task: int = 15
-    exclude_bad_nodes: bool = True
+    exclude_bad_nodes: bool = False
     max_excluded_nodes: int = 3
     extra_exclude_nodes: list[str] = field(default_factory=list)
     user: str = field(default_factory=lambda: os.environ.get("USER", "pdaasobrinho"))
@@ -343,6 +347,18 @@ def submit_slurm_job(
         return False, None, err_msg.strip()
 
 
+def _format_cooldown_human(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    if s >= 3600:
+        h, rem = divmod(s, 3600)
+        m = rem // 60
+        return f"{h}h{m:02d}m"
+    if s >= 60:
+        m, rem = divmod(s, 60)
+        return f"{m}m{rem:02d}s"
+    return f"{s}s"
+
+
 def evaluate_task_action(
     state: TaskSupervisorState,
     prog: TaskProgress,
@@ -350,14 +366,23 @@ def evaluate_task_action(
     bad_node_job_ids: set[str],
     now_ts: float,
     cfg: OrchestratorConfig,
+    n_running_tasks: int = 0,
 ) -> tuple[str, str]:
     """
     Decide the next supervisor action for one ontology task:
     Returns `(action, status_label)` where `action` is one of:
     `"done"`, `"active"`, `"cooldown"`, `"halted"`, `"submit"`.
+
+    When `n_running_tasks >= cfg.busy_running_threshold` (default 2), retries for
+    fast-failing tasks are throttled to `cfg.busy_retry_cooldown_sec` (default 2h)
+    to avoid repeatedly hitting broken GPU slots while healthy slots are already in use;
+    as soon as `n_running_tasks` drops below the threshold, normal cooldown applies again.
     """
     if prog.is_complete:
         state.fast_fail_streak = 0
+        state.last_fail_ts = None
+        state.normal_eligible_submit_ts = 0.0
+        state.next_eligible_submit_ts = 0.0
         state.halted_reason = None
         return "done", "Concluído"
 
@@ -379,6 +404,10 @@ def evaluate_task_action(
     if state.halted_reason is not None:
         return "halted", f"Pausado ({state.halted_reason})"
 
+    cluster_busy = (
+        cfg.busy_running_threshold > 0 and n_running_tasks >= cfg.busy_running_threshold
+    )
+
     # Task is NOT in squeue and NOT complete.
     # If we previously submitted a job, classify whether it exited via fast-fail or timeout.
     if state.last_submit_ts is not None and state.next_eligible_submit_ts <= 0.0:
@@ -393,27 +422,70 @@ def evaluate_task_action(
 
         if is_fast_fail:
             state.fast_fail_streak += 1
-            if state.fast_fail_streak >= cfg.max_fast_fails_per_task:
+            state.last_fail_ts = now_ts
+            if not (cluster_busy and flagged_bad_node) and (
+                state.fast_fail_streak >= cfg.max_fast_fails_per_task
+            ):
                 state.halted_reason = (
                     f"{state.fast_fail_streak} falhas rápidas seguidas — verifique logs/{state.job_name}_{state.last_job_id or '*'}.out"
                 )
                 return "halted", f"Pausado ({state.halted_reason})"
 
-            cooldown = min(
+            normal_cooldown = min(
                 float(cfg.max_cooldown_sec),
                 float(cfg.retry_cooldown_sec) * (1.5 ** (state.fast_fail_streak - 1)),
             )
-            state.next_eligible_submit_ts = now_ts + cooldown
-            rem = int(round(cooldown))
+            state.normal_eligible_submit_ts = now_ts + normal_cooldown
             cause = "nvidia-smi/GPU" if flagged_bad_node else "falha rápida"
+            if cluster_busy:
+                busy_cooldown = max(normal_cooldown, float(cfg.busy_retry_cooldown_sec))
+                state.next_eligible_submit_ts = now_ts + busy_cooldown
+                return (
+                    "cooldown",
+                    f"Cooldown {_format_cooldown_human(busy_cooldown)} após {cause} "
+                    f"({n_running_tasks} tarefas rodando, tentativa #{state.fast_fail_streak})",
+                )
+            state.next_eligible_submit_ts = now_ts + normal_cooldown
+            rem = int(round(normal_cooldown))
             return "cooldown", f"Cooldown {rem}s após {cause} (tentativa #{state.fast_fail_streak})"
 
         # Normal wall-clock timeout or progress-bearing exit -> reset fast-fail streak & re-queue
         state.fast_fail_streak = 0
+        state.last_fail_ts = None
+        state.normal_eligible_submit_ts = 0.0
         state.last_submit_ts = None
         return "submit", "Re-submetendo (retomada pós-timeout)"
 
-    if state.next_eligible_submit_ts > now_ts:
+    if state.fast_fail_streak > 0:
+        if cluster_busy:
+            base_fail_ts = (
+                state.last_fail_ts
+                if state.last_fail_ts is not None
+                else (state.last_submit_ts if state.last_submit_ts is not None else now_ts)
+            )
+            busy_eligible = base_fail_ts + float(cfg.busy_retry_cooldown_sec)
+            effective_eligible = max(
+                state.next_eligible_submit_ts,
+                state.normal_eligible_submit_ts,
+                busy_eligible,
+            )
+            state.next_eligible_submit_ts = effective_eligible
+            if effective_eligible > now_ts:
+                rem_str = _format_cooldown_human(effective_eligible - now_ts)
+                return (
+                    "cooldown",
+                    f"Cooldown ({rem_str} restantes, {n_running_tasks} tarefas rodando, streak={state.fast_fail_streak})",
+                )
+        else:
+            effective_eligible = (
+                state.normal_eligible_submit_ts
+                if state.normal_eligible_submit_ts > 0.0
+                else state.next_eligible_submit_ts
+            )
+            if effective_eligible > now_ts:
+                rem = int(round(effective_eligible - now_ts))
+                return "cooldown", f"Cooldown ({rem}s restantes, streak={state.fast_fail_streak})"
+    elif state.next_eligible_submit_ts > now_ts:
         rem = int(round(state.next_eligible_submit_ts - now_ts))
         return "cooldown", f"Cooldown ({rem}s restantes, streak={state.fast_fail_streak})"
 
@@ -473,9 +545,20 @@ def run_orchestrator_loop(
             else list(cfg.extra_exclude_nodes)
         )
 
+        n_running_tasks = sum(
+            1
+            for t in planned_tasks
+            if (active_jobs.get(states[t].job_name) or {}).get("state") == "R"
+        )
+
         print("\n" + "=" * 82)
         print(f"📊 STATUS DO TREINAMENTO NPAD — {exp_name} ({time.strftime('%Y-%m-%d %H:%M:%S')})")
         print(f"   Pasta: {exp_dir} | Partição: {cfg.partition} | Time: {cfg.time_limit}")
+        if cfg.busy_running_threshold > 0 and n_running_tasks >= cfg.busy_running_threshold:
+            print(
+                f"   Retry throttle ativo: {n_running_tasks} tarefas em execução "
+                f"(>= {cfg.busy_running_threshold} -> cooldown de {_format_cooldown_human(cfg.busy_retry_cooldown_sec)} entre retentativas)"
+            )
         if excluded_nodes:
             print(f"   Nós com falha excluídos (--exclude): {','.join(excluded_nodes)}")
         print("=" * 82)
@@ -495,6 +578,7 @@ def run_orchestrator_loop(
                 bad_node_job_ids=bad_job_ids,
                 now_ts=now_ts,
                 cfg=cfg,
+                n_running_tasks=n_running_tasks,
             )
 
             if action != "done":
@@ -608,6 +692,7 @@ def run_orchestrator_loop(
                     st.last_submit_ts = time.time()
                     st.last_splits_done_at_submit = prog.splits_done
                     st.next_eligible_submit_ts = 0.0
+                    st.normal_eligible_submit_ts = 0.0
                     st.total_submissions += 1
                     print(f"    ↳ 🚀 Submetido {t:<8} ({st.job_name}) -> {msg}", flush=True)
                 else:
@@ -681,13 +766,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gpus-per-node", type=int, default=1)
     parser.add_argument("--cpus-per-task", type=int, default=10)
     parser.add_argument("--mem", type=str, default="42G")
-    parser.add_argument("--time-limit", type=str, default="10:00:00")
+    parser.add_argument("--time-limit", type=str, default="06:00:00")
     parser.add_argument("--check-interval-sec", type=int, default=60)
     parser.add_argument("--fast-fail-threshold-sec", type=int, default=120)
     parser.add_argument("--retry-cooldown-sec", type=int, default=120)
     parser.add_argument("--max-cooldown-sec", type=int, default=600)
+    parser.add_argument("--busy-running-threshold", type=int, default=2, help="When at least this many tasks are actively running (R), throttle fast-fail retries to --busy-retry-cooldown-sec")
+    parser.add_argument("--busy-retry-cooldown-sec", type=int, default=7200, help="Retry cooldown in seconds (default 7200 = 2h) applied to failing tasks while >= --busy-running-threshold tasks are running")
     parser.add_argument("--max-fast-fails-per-task", type=int, default=15)
-    parser.add_argument("--no-exclude-bad-nodes", action="store_true", default=False)
+    parser.add_argument("--exclude-bad-nodes", action="store_true", default=False, help="Enable whole-node Slurm --exclude from bad_nodes.jsonl (disabled by default since NPAD V100 faults are per-GPU inside multi-GPU nodes)")
+    parser.add_argument("--no-exclude-bad-nodes", action="store_true", default=False, help="Deprecated no-op; whole-node exclusion is already disabled by default")
     parser.add_argument("--max-excluded-nodes", type=int, default=3)
     parser.add_argument("--exclude-nodes", type=str, default="", help="Optional comma-separated extra Slurm nodes to exclude")
     parser.add_argument("--user", type=str, default=os.environ.get("USER", "pdaasobrinho"))
@@ -937,8 +1025,10 @@ def main() -> None:
         fast_fail_threshold_sec=args.fast_fail_threshold_sec,
         retry_cooldown_sec=args.retry_cooldown_sec,
         max_cooldown_sec=args.max_cooldown_sec,
+        busy_running_threshold=args.busy_running_threshold,
+        busy_retry_cooldown_sec=args.busy_retry_cooldown_sec,
         max_fast_fails_per_task=args.max_fast_fails_per_task,
-        exclude_bad_nodes=not args.no_exclude_bad_nodes,
+        exclude_bad_nodes=bool(args.exclude_bad_nodes and not args.no_exclude_bad_nodes),
         max_excluded_nodes=args.max_excluded_nodes,
         extra_exclude_nodes=extra_excl,
         user=args.user,

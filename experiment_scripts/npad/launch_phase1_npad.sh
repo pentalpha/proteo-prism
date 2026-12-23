@@ -8,7 +8,7 @@ set -euo pipefail
 #   bash experiment_scripts/npad/launch_phase1_npad.sh
 #
 # Common overrides via environment variables:
-#   PARTITION=gpu-8-v100 TIME_LIMIT=10:00:00 SPLITS_MODE=first_last REP_PERC=0.08
+#   PARTITION=gpu-8-v100 TIME_LIMIT=06:00:00 SPLITS_MODE=first_last REP_PERC=0.08
 #   PLANNED_TASKS="MF BP CC DEEPLOC"
 #   EXPERIMENT_TYPE=phase1_npad_24_48_best_features
 #   DRY_RUN=1  (to test preparation & inspect generated sbatch commands without submitting)
@@ -29,7 +29,7 @@ else
 fi
 
 PARTITION="${PARTITION:-gpu-8-v100}"
-TIME_LIMIT="${TIME_LIMIT:-10:00:00}"
+TIME_LIMIT="${TIME_LIMIT:-06:00:00}"
 MEM="${MEM:-42G}"
 CPUS="${CPUS:-10}"
 DATA_DIR="${DATA_DIR:-${PROJECT_ROOT}/data}"

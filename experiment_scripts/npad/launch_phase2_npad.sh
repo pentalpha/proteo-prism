@@ -14,7 +14,7 @@ set -euo pipefail
 # Common overrides via environment variables:
 #   N_ROUNDS=3 N_RANDOM_CONFIGS=32 REP_PERC=0.08
 #   PLANNED_TASKS="MF BP CC DEEPLOC"
-#   PARTITION=gpu-8-v100 TIME_LIMIT=10:00:00
+#   PARTITION=gpu-8-v100 TIME_LIMIT=06:00:00
 #   OFFLOAD_CPU_STEPS=1 EXPORT_ONNX=1
 #   DRY_RUN=1
 # ==============================================================================
@@ -36,7 +36,7 @@ fi
 N_ROUNDS="${N_ROUNDS:-3}"
 N_RANDOM_CONFIGS="${N_RANDOM_CONFIGS:-32}"
 PARTITION="${PARTITION:-gpu-8-v100}"
-TIME_LIMIT="${TIME_LIMIT:-10:00:00}"
+TIME_LIMIT="${TIME_LIMIT:-06:00:00}"
 MEM="${MEM:-42G}"
 CPUS="${CPUS:-10}"
 DATA_DIR="${DATA_DIR:-${PROJECT_ROOT}/data}"

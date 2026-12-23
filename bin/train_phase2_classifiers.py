@@ -65,6 +65,8 @@ from proteo_prism.phase2_optimization import (
     estimate_cluster_valid_proteins_by_split,
     evaluate_full_ontology_raw_test_metrics,
     load_completed_task_trials,
+    plot_phase2_hyperparameter_spaces,
+    plot_phase2_optimization_timeline,
     plot_phase2_round_clusters_map,
     rebuild_optimization_trials_tables,
     unique_tmp_path,
@@ -258,51 +260,23 @@ def plot_phase2_optimization_progression(
     planned_tasks: list[str],
     n_rounds: int,
     out_path: Path,
+    n_random_configs: int | None = None,
 ) -> None:
-    """Plot per-task validation score distributions across Round 1, Round 2, and Round 3."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig = Figure(figsize=(5.4 * max(1, len(planned_tasks)), 4.8), facecolor="white")
-    FigureCanvasAgg(fig)
-    axes = fig.subplots(1, max(1, len(planned_tasks)), squeeze=False)
-
-    for idx, t_upper in enumerate(planned_tasks):
-        ax = axes[0, idx]
-        trials = load_completed_task_trials(exp_dir, t_upper)
-        by_rnd: dict[int, list[float]] = {1: [], 2: [], 3: []}
-        for tr in trials:
-            r = int(tr.get("round", 1))
-            ov = (tr.get("oof_validation") or {}).get("Overall Score")
-            if ov is not None and r in by_rnd:
-                by_rnd[r].append(100.0 * float(ov))
-
-        active_rnds = [r for r in range(1, n_rounds + 1) if by_rnd.get(r)]
-        if active_rnds:
-            data = [by_rnd[r] for r in active_rnds]
-            labels = [f"Round {r}\n(n={len(by_rnd[r])})" for r in active_rnds]
-            bp = ax.boxplot(data, tick_labels=labels, patch_artist=True, widths=0.45)
-            colors = {1: "#93c5fd", 2: "#fcd34d", 3: "#86efac"}
-            for patch, r in zip(bp["boxes"], active_rnds):
-                patch.set_facecolor(colors.get(r, "#cbd5e1"))
-                patch.set_alpha(0.85)
-            for pos, r in enumerate(active_rnds, start=1):
-                vals = by_rnd[r]
-                jitter = np.linspace(-0.08, 0.08, len(vals)) if len(vals) > 1 else [0.0]
-                ax.scatter(
-                    np.full(len(vals), pos) + jitter,
-                    vals,
-                    s=22,
-                    c="#1e293b",
-                    alpha=0.65,
-                    zorder=3,
-                )
-        ax.set_title(f"{t_upper} — Validation OOF Overall (%)", fontsize=10.5, fontweight="bold")
-        ax.set_ylabel("OOF Validation Overall Score (%)", fontsize=9.2, fontweight="bold")
-        ax.grid(True, axis="y", linestyle="--", alpha=0.35)
-
-    fig.tight_layout()
-    tmp_png = unique_tmp_path(out_path, suffix_ext=".png")
-    fig.savefig(tmp_png, dpi=160)
-    os.replace(tmp_png, out_path)
+    """Render Phase 2 optimization timeline and hyperparameter search-space figures."""
+    try:
+        plot_phase2_optimization_timeline(
+            exp_dir=exp_dir,
+            planned_tasks=planned_tasks,
+            n_random_configs=n_random_configs,
+            out_path=out_path,
+        )
+        plot_phase2_hyperparameter_spaces(
+            exp_dir=exp_dir,
+            planned_tasks=planned_tasks,
+            out_path=out_path.parent / "phase2_hyperparameter_spaces.png",
+        )
+    except Exception as exc:
+        sys.stderr.write(f"[phase2-timeline warning] Non-fatal plot update error: {exc}\n")
 
 
 def generate_phase2_markdown_report(

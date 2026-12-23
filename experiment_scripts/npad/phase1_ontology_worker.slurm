@@ -3,7 +3,7 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=42G
-#SBATCH --time=10:00:00
+#SBATCH --time=06:00:00
 #SBATCH --job-name=pprism_p1
 #SBATCH --output=logs/%x_%j.out
 

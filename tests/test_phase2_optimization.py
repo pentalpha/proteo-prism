@@ -343,9 +343,37 @@ class TestPhase2Optimization(unittest.TestCase):
                 val_metrics_dir=exp_dir / "validation_metrics",
                 planned_tasks={"BP": tracker_plan["BP"]},
                 current_task="BP",
+                active_training_tasks={"BP"},
             )
             self.assertGreater(snap["overall"]["duration_weight_planned"], 100000.0)
             self.assertEqual(snap["overall"]["n_models_done"], 1)
+            self.assertTrue(snap["tasks"]["BP"]["is_actively_training"])
+            self.assertIsNotNone(snap["tasks"]["BP"]["eta_remaining_sec"])
+            self.assertNotEqual(snap["tasks"]["BP"]["eta_remaining_human"], "unknown")
+
+            # When a task is NOT actively training, its ETA must be reported as `unknown`
+            snap_idle = tracker.sync_from_disk(
+                runs_dir=exp_dir / "runs",
+                val_metrics_dir=exp_dir / "validation_metrics",
+                planned_tasks={"BP": tracker_plan["BP"]},
+                current_task=None,
+                active_training_tasks=set(),
+                save_after=False,
+            )
+            self.assertFalse(snap_idle["tasks"]["BP"]["is_actively_training"])
+            self.assertIsNone(snap_idle["tasks"]["BP"]["eta_remaining_sec"])
+            self.assertEqual(snap_idle["tasks"]["BP"]["eta_remaining_human"], "unknown")
+            self.assertEqual(snap_idle["overall"]["eta_remaining_human"], "unknown")
+            # Per-round progress breakdown (R1, R2, R3) is tracked per task
+            bp_rounds = snap["tasks"]["BP"]["rounds"]
+            self.assertEqual(set(bp_rounds.keys()), {"1", "2", "3"})
+            self.assertEqual(bp_rounds["1"]["n_items_completed"], len(r1_bp["trials"]))
+            self.assertEqual(bp_rounds["2"]["n_items_completed"], len(r2_bp["trials"]))
+            self.assertEqual(bp_rounds["3"]["n_models_done"], 1)
+            # OverallProgressTracker.save() auto-updates all three progress figures together
+            self.assertTrue((exp_dir / "figures" / "overall_progress.png").is_file())
+            self.assertTrue((exp_dir / "figures" / "phase2_optimization_progression.png").is_file())
+            self.assertTrue((exp_dir / "figures" / "phase2_hyperparameter_spaces.png").is_file())
 
     def test_phase1_and_phase2_auto_resume_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

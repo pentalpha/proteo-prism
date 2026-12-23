@@ -1,40 +1,43 @@
-# Adaptação para NPAD (Slurm) — Guia Técnico & Handoff para a Fase B
+# Adaptação para NPAD (Slurm) — Guia Técnico, Mudanças em Produção & Status
 
-Este documento registra tudo o que foi implementado na **Fase A (preparação local)** da adaptação do **Proteo-PRISM** para execução distribuída no supercomputador **NPAD** (Slurm), explicando a arquitetura, as garantias de concorrência/retomada e o passo a passo exato de validação para o agente que atuará diretamente no NPAD (**Fase B**).
+**Última atualização:** 2026-12-23 *(Fase B validada em produção nas Fases 1 e 2; atualizado com ajustes reais do cluster NPAD)*
+
+Este documento registra a arquitetura de execução distribuída do **Proteo-PRISM** no supercomputador **NPAD** (UFRN / Slurm), cobrindo o que foi planejado na **Fase A**, os **desvios críticos descobertos na validação real em produção (Fase B)** e a operação atual tanto da **Fase 1** quanto da **Fase 2**.
 
 ---
 
 ## 1. Visão Geral da Arquitetura
 
-A pipeline de treinamento da Fase 1 foi adaptada para operar em **três estágios desacoplados**, permitindo paralelizar o treinamento das diferentes ontologias/tarefas (`MF`, `BP`, `CC`, `DEEPLOC`) em **jobs Slurm separados** (cada um com 1 GPU de 16 GB na partição `gpu-8-v100`) compartilhando com segurança a **mesma pasta de experimento** (`outputs/experiments/<experiment_name>/`):
+A pipeline de treinamento (Fases 1 e 2) opera em **três estágios desacoplados**, permitindo paralelizar as diferentes ontologias/tarefas (`MF`, `BP`, `CC`, `DEEPLOC`) em **jobs Slurm separados** (cada um com 1 GPU Tesla V100-16GB na partição `gpu-8-v100`, walltime padrão `06:00:00`) compartilhando com segurança a **mesma pasta de experimento** (`outputs/experiments/<experiment_name>/`):
 
 ```text
-[Nó de Login NPAD — dentro de tmux/screen]
+[Nó de Login NPAD — dentro de `screen` (`tmux` não está instalado)]
   │
-  ├─ 1) Preparação única (`train_phase1_classifiers.py --prepare-only`)
+  ├─ 1) Preparação única (`--prepare-only`, local ou via `--offload-cpu-steps` em nó de CPU)
   │     • Verifica/baixa dados PDDB 2 + `go-basic.obo` + `emb.physic_features.parquet`
   │     • Garante split (`protein_splits.parquet`), clustering (`clustering-40-24-48`)
-  │       e `significant_rep_*.json`
+  │       e seleções de clusters representativos (`significant_rep_*.json` / R1→R2→R3)
   │     • Gera Parquets semi-prontos (`prepared_features/` e `prepared_targets/`)
   │     • Grava `<exp_dir>/experiment_config.json` (contrato congelado do experimento)
   │
-  ├─ 2) Supervisão paralela (`bin/npad_slurm_orchestrator.py`)
-  │     Submete até 4 jobs Slurm independentes em paralelo (`gpu-8-v100`):
-  │       ├── sbatch ... phase1_ontology_worker.slurm <exp_dir> MF
-  │       ├── sbatch ... phase1_ontology_worker.slurm <exp_dir> BP
-  │       ├── sbatch ... phase1_ontology_worker.slurm <exp_dir> CC
-  │       └── sbatch ... phase1_ontology_worker.slurm <exp_dir> DEEPLOC
+  ├─ 2) Supervisão paralela (`bin/npad_slurm_orchestrator.py --phase {1,2}`)
+  │     Submete até 4 jobs Slurm independentes em paralelo (`gpu-8-v100`, `--time=06:00:00`):
+  │       ├── sbatch ... phase{1,2}_ontology_worker.slurm <exp_dir> MF
+  │       ├── sbatch ... phase{1,2}_ontology_worker.slurm <exp_dir> BP
+  │       ├── sbatch ... phase{1,2}_ontology_worker.slurm <exp_dir> CC
+  │       └── sbatch ... phase{1,2}_ontology_worker.slurm <exp_dir> DEEPLOC
   │
   │     Em cada job GPU:
-  │       • Pré-diagnóstico rápido de `nvidia-smi` + `cupy` (se falhar → grava nó em
+  │       • Pré-diagnóstico rápido de `nvidia-smi` + `cupy` (se falhar → grava registro em
   │         `<exp_dir>/bad_nodes.jsonl` e sai com código `42` em <5s)
-  │       • Executa `train_phase1_classifiers.py --experiment-dir <exp_dir> --tasks <TASK> --skip-download`
-  │       • Pula clusters e splits já concluídos no disco (`[resume-skip]`)
+  │       • Executa `train_phase{1,2}_classifiers.py --experiment-dir <exp_dir> --tasks <TASK> --skip-download`
+  │       • Pula tentativas, clusters e splits já concluídos no disco (`[resume-skip]`)
+  │       • Reconstroi `overall_progress.{json,txt,png}` (e figuras da Fase 2) a partir do disco
   │
-  └─ 3) Finalização unificada (`train_phase1_classifiers.py --experiment-dir <exp_dir> --finalize-only`)
+  └─ 3) Finalização unificada (`--finalize-only`, local ou via `--offload-cpu-steps` em nó de CPU)
         • Agrega todos os `validation_metrics/<cluster_id>_cluster_summary.json` das 4 tarefas
-        • Gera `stats.json`, `figures/phase1_metrics_summary.png`, `figures/perf_ia_freq_*.png`,
-          relatório em `outputs/reports/<experiment_name>.md` (e `--export-onnx` opcional)
+        • Gera `stats.json`, figuras finais, relatório em `outputs/reports/<experiment_name>.md`
+          e exportação/verificação ONNX (`--export-onnx`, com threads limitadas ao cgroup Slurm)
 ```
 
 ---
@@ -85,108 +88,80 @@ Alterações em `bin/train_phase1_classifiers.py`, `bin/train_single_split_gbdt.
   - `OverallProgressTracker.sync_from_disk(...)` e `rebuild_incremental_val_metrics(...)` reconstroem `overall_progress.{json,txt,png}` e `validation_metrics_incremental.json` lendo os artefatos disjuntos do disco — nenhum worker sobrescreve o progresso de outra ontologia.
   - Enquanto outras ontologias ainda estiverem rodando, o worker que terminar grava `stats_partial.json` e libera a GPU; `stats.json` + relatório só são gerados quando 100% dos clusters de todas as `planned_tasks` estiverem no disco.
 
-### 2.4. Worker Slurm e Orquestrador no Nó de Login
-- **`experiment_scripts/npad/phase1_ontology_worker.slurm`**:
-  - Padrão `#SBATCH`: `--partition=gpu-8-v100`, `--gpus-per-node=1`, `--cpus-per-task=10`, `--mem=42G`, `--time=10:00:00`, `--output=logs/%x_%j.out` (todos sobrescrevíveis pelo orquestrador).
+### 2.4. Workers Slurm, Runner de CPU e Orquestrador no Nó de Login
+- **`experiment_scripts/npad/phase1_ontology_worker.slurm` e `phase2_ontology_worker.slurm`**:
+  - Padrão `#SBATCH`: `--partition=gpu-8-v100`, `--gpus-per-node=1`, `--cpus-per-task=10`, `--mem=42G`, **`--time=06:00:00`** *(reduzido de `10:00:00` após validação do limite real da partição)*, `--output=logs/%x_%j.out`.
   - Carrega `module load ${NPAD_CUDA_MODULE:-compilers/nvidia/cuda/12.6}` e resolve Python na ordem: `NPAD_PYTHON_BIN` → `NPAD_CONDA_ENV` → `./env/bin/python` → `conda activate pyboost`.
-  - **Pré-diagnóstico rápido de GPU/`nvidia-smi`**: executa `timeout 20s nvidia-smi` e um teste curto de `subprocess.check_output(["nvidia-smi", "-L"])` + alocação CuPy na GPU 0. Se falhar, registra timestamp/job/nó em `<exp_dir>/bad_nodes.jsonl` e `<exp_dir>/bad_nodes.txt` e encerra imediatamente com **exit code `42`** antes de tocar nos arquivos de treinamento.
-- **`bin/npad_slurm_orchestrator.py`** *(inspirado em `plm_benchmarking/launch_npad.py`)*:
-  - Executa `--prepare-only` (com auto-resume por padrão; use `--fresh` para forçar novo experimento) no nó de login.
-  - Submete e monitora cada ontologia **independentemente** (se `MF` falhar em 5s num nó ruim enquanto `BP` está rodando há 3h num nó bom, `MF` é re-enfileirado sem esperar `BP` terminar).
-  - **Falha rápida (`nvidia-smi` / <120s sem progresso)**: aplica cooldown exponencial (`120s`, `180s`, `270s`, ..., teto `600s`), inclui `--exclude=<últimos_nós_ruins>` (limitado a `--max-excluded-nodes 3` para nunca travar a partição) e possui circuit-breaker (`--max-fast-fails-per-task 15`) caso haja erro real de código/ambiente.
-  - **Timeout normal de parede (`10:00:00`)**: detecta que o job saiu do `squeue` com progresso (ou rodou >=120s), zera o contador de falhas rápidas e re-submete imediatamente na mesma `<exp_dir>`.
-  - **Finalização**: quando todas as tarefas chegam a 100%, roda `--finalize-only` no nó de login.
+  - **Pré-diagnóstico rápido de GPU/`nvidia-smi`**: executa `timeout 20s nvidia-smi` e um teste curto de `subprocess.check_output(["nvidia-smi", "-L"])` + alocação CuPy na GPU 0. Se falhar (ex.: slot com `infoROM is corrupted`), registra timestamp/job/nó em `<exp_dir>/bad_nodes.jsonl` e `<exp_dir>/bad_nodes.txt` e encerra imediatamente com **exit code `42`** antes de tocar nos arquivos de treinamento.
+- **Runner Dinâmico de CPU (`bin/npad_cpu_runner.py`, `experiment_scripts/npad/cpu_runner.slurm`, `experiment_scripts/npad/run_cpu_npad.sh`)**:
+  - Consulta `sinfo`/`squeue` e escolhe automaticamente a partição de CPU menos carregada (excluindo partições GPU e **`3tb`**, pois `amd-3tb`/`fat07` sofre gargalo grave de NFS/I/O).
+  - Limita `POLARS_MAX_THREADS`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` e `NUMEXPR_NUM_THREADS` a `SLURM_CPUS_PER_TASK`.
+  - Integrado ao orquestrador via `--offload-cpu-steps` para tirar `--prepare-only` e `--finalize-only --export-onnx` do nó de login.
+- **`bin/npad_slurm_orchestrator.py`** *(suporta `--phase 1` e `--phase 2`)*:
+  - Executa `--prepare-only` (local ou via `--offload-cpu-steps` em nó de CPU, com auto-resume por padrão; use `--fresh` para forçar novo experimento).
+  - Submete e monitora cada ontologia **independentemente** (se `MF` falhar em 5s num slot ruim enquanto `BP` está rodando há 3h num slot bom, `MF` é re-enfileirado sem esperar `BP` terminar).
+  - **Exclusão de nós desabilitada por padrão (`exclude_bad_nodes=False`):** como `gpu-8-v100` só tem 2 nós (`gpunode0`, `gpunode1`) e as falhas são por **GPU individual** dentro deles, `--exclude` de nós inteiros foi desativado por padrão (disponível apenas sob demanda via `--exclude-bad-nodes` ou `--exclude-nodes`).
+  - **Falha rápida & throttling em cluster ocupado:**
+    - Com `< 2` tarefas em execução (`R`): aplica cooldown exponencial (`120s`, `180s`, `270s`, ..., teto `600s`) e circuit-breaker (`--max-fast-fails-per-task 15`).
+    - Com `≥ 2` tarefas em execução (`--busy-running-threshold 2`): aplica cooldown longo (`--busy-retry-cooldown-sec 7200` = **2h**) entre retentativas de tarefas com falha rápida e não pausa permanentemente por falhas `bad_node`. Assim que o número de tarefas em `R` cai abaixo de 2, tarefas já fora do cooldown normal acordam imediatamente para ocupar a GPU liberada.
+  - **Timeout normal de parede (`06:00:00`)**: detecta que o job saiu do `squeue` com progresso (ou rodou ≥120s), zera o contador de falhas rápidas e re-submete imediatamente na mesma `<exp_dir>`.
+  - **Finalização**: quando todas as tarefas chegam a 100%, roda `--finalize-only` (local ou offloaded para nó de CPU).
 - **Wrappers prontos**:
-  - `experiment_scripts/npad/launch_phase1_npad.sh`: lançamento padrão (`24-48`, `rep_perc=0.08`, `MF BP CC DEEPLOC`, `best_extra_features.json`).
-  - `experiment_scripts/npad/smoke_test_npad.sh`: teste ponta a ponta rápido (`rep_perc=0.005`, 1 cluster por ontologia, `--time=01:00:00`).
+  - Fase 1: `experiment_scripts/npad/launch_phase1_npad.sh` e `experiment_scripts/npad/smoke_test_npad.sh`.
+  - Fase 2: `experiment_scripts/npad/launch_phase2_npad.sh` e `experiment_scripts/npad/smoke_test_phase2_npad.sh`.
 
 ---
 
-## 3. Checklist Passo a Passo para o Agente da Fase B (no NPAD)
+## 3. Mudanças em Relação ao Plano Inicial (Lições da Fase B no NPAD)
 
-Execute os passos abaixo **no nó de login do NPAD**, na raiz do repositório `proteo-prism`:
+Todos os itens planejados da Fase B foram validados no cluster real do NPAD entre **2026-12-14 e 2026-12-23** (`smoke_test` + ONNX parity + Fase 1 8% concluída em 3h01m + Fase 2 completa de 3 rodadas em andamento com `40.2%` / `622/1422` modelos concluídos). Os principais desvios em relação ao desenho original da Fase A foram:
 
-### Passo 1 — Conferir Ambiente, Módulos, Partições e Dados
+| Planejamento Inicial (Fase A) | Realidade Encontrada no NPAD (Fase B) | Ajuste Aplicado |
+|---|---|---|
+| `--time=10:00:00` na `gpu-8-v100` | Partição V100-16GB impõe limite de **6 horas** (`06:00:00`). | Default alterado para `06:00:00` no orquestrador, workers e launchers. |
+| `--exclude=<bad_nodes>` ativo por padrão | `gpu-8-v100` tem só 2 nós (`gpunode0`, `gpunode1`) e o defeito (`infoROM is corrupted`) é em **GPUs individuais** dentro deles. Excluir nós inteiros bloqueou ambos os nós e paralisou a fila em 16/12. | `exclude_bad_nodes=False` por padrão; `bad_nodes.jsonl` mantido para telemetria e detecção de falha rápida. |
+| Retentativas rápidas (`120s–600s`) sempre, pausando em 15 falhas | Com apenas 1–2 tarefas rodando estáveis por vez, retentar uma 3ª tarefa a cada poucos minutos bombardeava slots quebrados e pausou `CC`. | Throttling automático de **2h** (`--busy-retry-cooldown-sec 7200`) quando `≥ 2` tarefas estão em `R`, sem halt em falhas de GPU durante período ocupado, com wakeup imediato quando uma GPU libera. |
+| `--prepare-only` e `--finalize-only` no nó de login | Carga pesada de CPU no nó de login; além disso `onnxruntime` travava (>20 min) criando 64–384 threads em cgroup de 8 CPUs, e `amd-3tb` (`fat07`) levou 104s só para `import numpy`. | Criado `npad_cpu_runner.py` (excluindo `3tb`), adicionada `--offload-cpu-steps` ao orquestrador e limitadas threads no `_SplitONNXRunner` (`intra_op_num_threads` ≤ `SLURM_CPUS_PER_TASK`, `inter_op_num_threads=1`). |
+| Sessão persistente via `tmux` | `tmux` não está instalado no nó de login do NPAD. | Uso padronizado de **`screen`** (`screen -dmS pprism_phase2 ...`). |
+| Dashboard `overall_progress.png` com painel `Current Task` | Com 4 jobs Slurm paralelos, `Current Task` não faz sentido e não mostrava o estágio de cada rodada da Fase 2. | Removido `Current Task`; criadas 3 barras `0–100%` por rodada (`R1`, `R2`, `R3`) + coluna `Task ETA` apenas para tarefas rodando em `squeue` (`unknown` para pausadas), auto-atualizando também `phase2_optimization_progression.png` e `phase2_hyperparameter_spaces.png`. |
+
+---
+
+## 4. Comandos Operacionais Atualizados no NPAD
+
+### Ambiente e Verificação Rápida
 ```bash
-# 1. Verificar partições GPU disponíveis e nomes de nós no NPAD
+# Verificar partições GPU disponíveis e fila ativa
 sinfo -p gpu-8-v100,gpu-4-a100,gpu-4-h200 -o "%P %a %l %D %t %N"
+squeue -u "$USER" -o "%10i %32j %4t %10M %12R"
 
-# 2. Verificar módulo CUDA e ambiente Python/Conda (`pyboost` ou `./env`)
-module avail compilers/nvidia/cuda 2>&1 | head -n 30
-conda env list || true
-ls -la env/bin/python 2>/dev/null || true
-
-# 3. Verificar se o ambiente Python no NPAD tem todas as dependências (polars, py_boost, cupy, biopython, scikit-learn, matplotlib, joblib)
-conda activate pyboost   # ou source env/bin/activate
-python -c "import polars, numpy, scipy, sklearn, matplotlib, joblib, Bio; print('CPU deps OK')"
+# Listar partições de CPU ranqueadas (exclui GPU e 3tb por padrão)
+bash experiment_scripts/npad/run_cpu_npad.sh --list-partitions
 ```
-> **Nota**: No nó de login normalmente **não** há GPU — não se preocupe se `cupy`/`py_boost` só funcionarem dentro do nó computacional GPU. Confirme apenas que `py_boost` e `cupy` estão instalados no ambiente (`pip list | grep -E "py-boost|cupy|polars|biopython"`).
 
-### Passo 2 — Reaproveitar Dados PDDB 2 do Scratch do NPAD (se disponíveis)
-Antes de baixar dados da internet, verifique se os arquivos da release 2 já existem no NPAD (como em `/home/pdaasobrinho/scratch/release_2` ou `/home/pdaasobrinho/data/dimension_db/release_2`):
+### Lançamento e Retomada (usando `screen`)
 ```bash
-ls -lh /home/pdaasobrinho/scratch/release_2/ 2>/dev/null || true
-mkdir -p data/pddb2
+# Fase 1 (24-48, rep_perc=0.08, 4 GPUs V100 em paralelo, walltime 6h)
+screen -dmS pprism_phase1 bash -lc 'bash experiment_scripts/npad/launch_phase1_npad.sh 2>&1 | tee -a logs/orchestrator_phase1.log'
 
-# Se `emb.esm2_150_{mean,parti,std,max}.parquet`, `emb.interpro_autoencoded.parquet`
-# ou `emb.taxid_autoencoded.parquet` já estiverem no scratch, crie symlinks em `data/pddb2/`:
-for f in /home/pdaasobrinho/scratch/release_2/emb.esm2_150_*.parquet \
-         /home/pdaasobrinho/scratch/release_2/emb.interpro_autoencoded.parquet \
-         /home/pdaasobrinho/scratch/release_2/emb.taxid_autoencoded.parquet; do
-    [ -e "$f" ] && ln -sf "$f" data/pddb2/
-done
-```
-> **Importante**: `emb.physic_features.parquet` (usado por `CC` via `best_extra_features.json`) será gerado automaticamente no nó de login durante o `--prepare-only` chamando `bin/build_physic_features.py` (que baixa `uniprot_sprot.fasta.gz` de `ucrania.imd.ufrn.br` se não existir em `data/pddb2/`). Se o arquivo já foi copiado via `scp`/`rsync` da máquina local para `data/pddb2/emb.physic_features.parquet`, essa etapa é pulada instantaneamente.
+# Fase 2 (3 rodadas, offload de etapas CPU para nó de CPU, retomada automática na mesma pasta)
+screen -dmS pprism_phase2 bash -lc 'bash experiment_scripts/npad/launch_phase2_npad.sh 2>&1 | tee -a logs/orchestrator_phase2.log'
 
-### Passo 3 — Rodar Dry-Run no Nó de Login (Sem Submeter Jobs)
-```bash
-DRY_RUN=1 bash experiment_scripts/npad/smoke_test_npad.sh
-```
-Verifique na saída:
-1. `[prepare-only] Workspace ready at outputs/experiments/...` sem erros.
-2. `Extra features : {'MF': ['interpro', 'taxid'], 'BP': ['interpro', 'taxid'], 'CC': ['interpro', 'taxid', 'physic_core6_5bins'], 'DEEPLOC': []}`.
-3. Os 4 comandos `sbatch` gerados para `MF`, `BP`, `CC` e `DEEPLOC` com os caminhos corretos.
-
-### Passo 4 — Executar Smoke Test Real no Slurm (`rep_perc=0.005`)
-Dentro de uma sessão `tmux` ou `screen` no nó de login:
-```bash
-tmux new -s pprism_smoke
-bash experiment_scripts/npad/smoke_test_npad.sh
-```
-Valide os 4 pontos críticos no NPAD real:
-1. Os 4 jobs (`MF`, `BP`, `CC`, `DEEPLOC`) sobem em paralelo no `squeue -u $USER`.
-2. Inspecione `logs/pprism_*_<jobid>.out`: confirme que `module load` + ativação do ambiente Python + `[Pre-Flight OK] CuPy verified GPU 0: ...` funcionaram.
-   - Se o módulo CUDA no NPAD tiver outro nome (ex.: `cuda/12.6`), ajuste via `export NPAD_CUDA_MODULE=<nome>` antes de lançar (e atualize o default em `phase1_ontology_worker.slurm`).
-   - Se o conda env tiver outro nome, passe `export NPAD_CONDA_ENV=<nome>` ou `export NPAD_PYTHON_BIN=/caminho/python`.
-3. Se algum nó `gpu-8-v100` falhar no `nvidia-smi`, confirme que o job sai com `42`, registra o nó em `<exp_dir>/bad_nodes.jsonl`, e o orquestrador aguarda o cooldown e re-submete com `--exclude=<nó>`.
-4. Ao final (~3–5 min), confirme que `<exp_dir>/stats.json`, `<exp_dir>/figures/phase1_metrics_summary.png`, `<exp_dir>/figures/perf_ia_freq_*.png` e `outputs/reports/<exp_name>.md` foram gerados com todas as 4 tarefas.
-
-### Passo 5 — Validar Retomada Pós-Timeout (Opcional, Altamente Recomendado)
-Antes de rodar um experimento de vários dias, teste uma interrupção controlada:
-1. Durante um experimento em andamento, cancele apenas 1 job (ex.: `scancel <job_id_BP>` após ele terminar o `split_0`).
-2. Observe o orquestrador detectar a saída da fila, re-submeter `BP`, e no novo `logs/pprism_*_BP_<new_id>.out` confirmar `[resume-skip] Split <cid>/split_0 already completed on disk`.
-
-### Passo 6 — Lançar Treinamento Completo da Fase 1 no NPAD
-Dentro de `tmux`/`screen`:
-```bash
-tmux new -s pprism_phase1
-# Exemplo padrão (24-48, rep_perc=0.08, splits 0 e 4, 4 GPUs V100 em paralelo):
-bash experiment_scripts/npad/launch_phase1_npad.sh
-
-# Ou para rodar todos os 5 splits (`all`):
-SPLITS_MODE=all EXPERIMENT_TYPE=phase1_npad_24_48_all5splits \
-  bash experiment_scripts/npad/launch_phase1_npad.sh
+# Anexar / desanexar sem encerrar (Ctrl+A, D)
+screen -r pprism_phase2
 ```
 
 ---
 
-## 4. Diagnóstico Rápido de Problemas Comuns no NPAD
+## 5. Diagnóstico Rápido de Problemas Comuns no NPAD
 
 | Sintoma | Onde Checar | Ação |
 |---|---|---|
-| Job morre em <10s com exit `42` | `<exp_dir>/bad_nodes.txt` e `logs/<job>_<id>.out` | Comportamento esperado em nó V100 com NVML/`nvidia-smi` quebrado. O orquestrador aplica cooldown e exclui o nó automaticamente. |
-| Job morre em <10s com exit `1` ou `3` | `logs/<job>_<id>.out` | Provável erro de `module load` ou `conda activate`. Ajuste `NPAD_CUDA_MODULE`, `NPAD_CONDA_ENV` ou `NPAD_PYTHON_BIN`. |
-| `sbatch` rejeita partição/memória/tempo | Saída do orquestrador no `tmux` | Cheque limites com `sinfo` / `sacctmgr show qos` e sobrescreva `PARTITION=... MEM=... TIME_LIMIT=... CPUS=...`. |
-| Orquestrador pausou tarefa (`[✗] Pausado`) | `logs/<job>_<id>.out` | Atingiu `--max-fast-fails-per-task` (padrão 15). Corrija a causa raiz e relance `launch_phase1_npad.sh` (ele retomará a mesma `<exp_dir>` automaticamente). |
-| Nó computacional sem acesso à internet | `logs/<job>_<id>.out` | Workers sempre rodam com `--skip-download`. Se acusar arquivo faltando, execute `train_phase1_classifiers.py --experiment-dir <exp_dir> --prepare-only` no nó de login. |
+| Job morre em <10s com exit `42` | `<exp_dir>/bad_nodes.jsonl` e `logs/<job>_<id>.out` | Esperado ao cair em slot V100 com `infoROM is corrupted` / NVML quebrado. Com `< 2` tarefas em `R`, retenta após `120s–600s`; com `≥ 2` em `R`, aguarda `2h` (ou acorda assim que uma GPU libera). |
+| `Requested node configuration is not available` | Saída do orquestrador / `squeue` | Confirme que `--exclude-bad-nodes` **não** está ativo (excluir `gpunode0` e `gpunode1` simultaneamente esvazia a `gpu-8-v100`). |
+| Job morre em <10s com exit `1` ou `3` | `logs/<job>_<id>.out` | Provável erro de `module load` ou ambiente `./env` (`pyboost`). Ajuste `NPAD_CUDA_MODULE`, `NPAD_CONDA_ENV` ou `NPAD_PYTHON_BIN`. |
+| `sbatch` avisa/rejeita limite de tempo | Saída do orquestrador | `gpu-8-v100` tem limite de **`06:00:00`**. Use `TIME_LIMIT=06:00:00` (já é o padrão atual). |
+| Orquestrador pausou tarefa (`[✗] Pausado`) | `logs/<job>_<id>.out` | Atingiu `--max-fast-fails-per-task` (15) em período não ocupado (ou em versão anterior do orquestrador). Inspecione o log e relance apontando para a mesma `--experiment-dir` (retomada automática). |
+| Job de CPU extremamente lento (`import numpy` > 60s) | `logs/<cpu_job>_<id>.out` | Provavelmente caiu em `amd-3tb` (`fat07`). Use sempre `bin/npad_cpu_runner.py` com exclusão padrão de `3tb`. |
+| Nó computacional sem acesso à internet | `logs/<job>_<id>.out` | Workers sempre rodam com `--skip-download`. Se faltar arquivo base, rode `--prepare-only` no nó de login (ou via `npad_cpu_runner.py` se os arquivos locais já estiverem no scratch). |
 

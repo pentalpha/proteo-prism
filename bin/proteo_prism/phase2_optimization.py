@@ -1010,3 +1010,1488 @@ def evaluate_full_ontology_raw_test_metrics(
         normalize_go=False,
     )
 
+
+def _decollide_y_positions(y_targets: list[float], min_gap: float) -> list[float]:
+    """Nudge sorted vertical label positions apart so right-edge labels never overlap."""
+    if not y_targets:
+        return []
+    indexed = sorted(enumerate(y_targets), key=lambda x: x[1])
+    adjusted = [val for _, val in indexed]
+    # Forward pass (push up)
+    for i in range(1, len(adjusted)):
+        if adjusted[i] - adjusted[i - 1] < min_gap:
+            adjusted[i] = adjusted[i - 1] + min_gap
+    # Backward re-centering pass
+    shift = float(np.mean(adjusted) - np.mean([v for _, v in indexed]))
+    adjusted = [v - 0.5 * shift for v in adjusted]
+    for i in range(1, len(adjusted)):
+        if adjusted[i] - adjusted[i - 1] < min_gap:
+            adjusted[i] = adjusted[i - 1] + min_gap
+    out = [0.0] * len(y_targets)
+    for (orig_idx, _), new_y in zip(indexed, adjusted):
+        out[orig_idx] = new_y
+    return out
+
+
+def plot_phase2_optimization_timeline(
+    exp_dir: Path,
+    planned_tasks: list[str] | None = None,
+    n_random_configs: int | None = None,
+    out_path: Path | None = None,
+) -> Path | None:
+    """
+    Render a wider 2-row optimization & Round 3 progress figure
+    (`figures/phase2_optimization_progression.png`):
+
+      - Top row (3 panels side-by-side):
+          * A1 (Round 1): Cumulative maximum OOF Validation `Overall Score (%)` vs.
+            Round 1 configurations evaluated (`1..N_R1`), one line per Round 1 cluster
+            colored by task.
+          * A2 (Round 2): Separate panel with parameter count restarting at `1`, showing
+            cumulative maximum OOF Validation `Overall Score (%)` across Round 2 trials
+            (with Round-1-only clusters held as low-alpha horizontal dotted lines).
+          * A3 (Round 3): `Freq x IA` scatter landscape of all planned Round 3 clusters
+            (`X = Mean Frequency` on log scale, `Y = Mean IA`), colored by 5-split OOF
+            `Overall Score (%)` for trained clusters and neutral gray for untrained clusters.
+      - Bottom row (spanning full width):
+          * B: Wall-clock timeline (`X = date/time`) showing the live mean OOF Validation
+            `Overall Score (%)` of each task across all evaluated clusters up to time `X`
+            (including Round 1, Round 2, and Round 3 completions).
+    """
+    from datetime import timedelta
+    import matplotlib.cm as cm
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
+    import matplotlib.dates as mdates
+    from matplotlib.lines import Line2D
+    from proteo_prism.reporting import _resolve_deeploc_freq_and_ia
+
+    exp_dir = Path(exp_dir)
+    exp_cfg_p = exp_dir / "experiment_config.json"
+    exp_cfg: dict[str, Any] = {}
+    if exp_cfg_p.is_file():
+        try:
+            exp_cfg = json.loads(exp_cfg_p.read_text(encoding="utf-8"))
+        except Exception:
+            exp_cfg = {}
+
+    if planned_tasks is None:
+        planned_tasks = [str(t).upper() for t in exp_cfg.get("planned_tasks", ["MF", "BP", "CC", "DEEPLOC"])]
+    if n_random_configs is None and exp_cfg.get("n_random_configs") is not None:
+        n_random_configs = int(exp_cfg["n_random_configs"])
+
+    dest_path = out_path or (exp_dir / "figures" / "phase2_optimization_progression.png")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    task_palette = {
+        "MF": "#1f77b4",
+        "BP": "#2a9d8f",
+        "CC": "#e76f51",
+        "DEEPLOC": "#7c3aed",
+    }
+    task_markers = {
+        "MF": "o",
+        "BP": "s",
+        "CC": "^",
+        "DEEPLOC": "D",
+    }
+    task_display = {
+        "MF": "MF",
+        "BP": "BP",
+        "CC": "CC",
+        "DEEPLOC": "DeepLoc",
+    }
+
+    # Resolve which clusters are scheduled for Round 2 and Round 3
+    round_sels_cfg: dict[str, Any] = exp_cfg.get("round_selections_by_task") or {}
+    planned_items_cfg: dict[str, Any] = exp_cfg.get("planned_clusters_by_task") or {}
+    r2_selected_by_task: dict[str, set[str]] = {}
+    r3_planned_by_task: dict[str, list[str]] = {}
+
+    for t_upper in planned_tasks:
+        r2_ids = set(str(c) for c in (round_sels_cfg.get(t_upper) or {}).get("round2_cluster_ids", []))
+        if not r2_ids:
+            r2_plan_p = exp_dir / "optimization" / f"round2_plan_{t_upper}.json"
+            if r2_plan_p.is_file():
+                try:
+                    r2_ids = set(str(c) for c in json.loads(r2_plan_p.read_text(encoding="utf-8")).get("selected_clusters", []))
+                except Exception:
+                    pass
+        r2_selected_by_task[t_upper] = r2_ids
+
+        r3_ids = [str(c) for c in (round_sels_cfg.get(t_upper) or {}).get("round3_cluster_ids", [])]
+        if not r3_ids and planned_items_cfg.get(t_upper):
+            r3_ids = [
+                str(it["cluster_id"])
+                for it in planned_items_cfg[t_upper]
+                if int(it.get("round", 0)) == 3 and it.get("cluster_id")
+            ]
+        if not r3_ids:
+            r3_plan_p = exp_dir / "optimization" / f"round3_plan_{t_upper}.json"
+            if r3_plan_p.is_file():
+                try:
+                    r3_ids = [
+                        str(a["cluster_id"])
+                        for a in json.loads(r3_plan_p.read_text(encoding="utf-8")).get("assignments", [])
+                        if a.get("cluster_id")
+                    ]
+                except Exception:
+                    pass
+        r3_planned_by_task[t_upper] = list(dict.fromkeys(r3_ids))
+
+    # Load completed trials across Rounds 1, 2, and 3
+    r1_trials_by_task: dict[str, list[dict[str, Any]]] = {}
+    r2_trials_by_task: dict[str, list[dict[str, Any]]] = {}
+    r3_score_by_cid: dict[str, float] = {}
+    timeline_trials_by_task: dict[str, list[dict[str, Any]]] = {}
+    test_timeline_by_task: dict[str, list[dict[str, Any]]] = {}
+    trial_meta_fallback: dict[str, dict[str, Any]] = {}
+
+    for t_upper in planned_tasks:
+        recs = load_completed_task_trials(exp_dir, t_upper, rounds_filter={1, 2, 3})
+        r1_list: list[dict[str, Any]] = []
+        r2_list: list[dict[str, Any]] = []
+        t_all_list: list[dict[str, Any]] = []
+        t_test_list: list[dict[str, Any]] = []
+        seen_r3_cids: set[str] = set()
+        seen_r3_test_cids: set[str] = set()
+
+        for r in recs:
+            cid = str(r.get("cluster_id") or "")
+            c_meta = r.get("cluster_metadata") or {}
+            if cid and cid not in trial_meta_fallback and (c_meta.get("freq_mean") is not None and c_meta.get("ia_mean") is not None):
+                trial_meta_fallback[cid] = {
+                    "freq_mean": float(c_meta["freq_mean"]),
+                    "ia_mean": float(c_meta["ia_mean"]),
+                    "n_terms": int(r.get("n_terms") or 30),
+                }
+            ts_raw = str(r.get("completed_at") or "")
+            try:
+                dt = datetime.fromisoformat(ts_raw)
+            except Exception:
+                dt = None
+            rnd = int(r.get("round", 1))
+
+            if rnd == 3 and cid:
+                test_ov = (r.get("test_ensemble_raw") or r.get("test_ensemble") or {}).get("Overall Score")
+                if test_ov is not None and not (isinstance(test_ov, float) and math.isnan(test_ov)):
+                    t_test_list.append(
+                        {
+                            "cluster_id": cid,
+                            "_score_pct": 100.0 * float(test_ov),
+                            "_dt": dt,
+                        }
+                    )
+                    seen_r3_test_cids.add(cid)
+
+            ov = (r.get("oof_validation") or {}).get("Overall Score")
+            if ov is None or (isinstance(ov, float) and math.isnan(ov)):
+                continue
+            sc_pct = 100.0 * float(ov)
+            item = {**r, "_score_pct": sc_pct, "_dt": dt}
+            if rnd == 1:
+                r1_list.append(item)
+            elif rnd == 2:
+                r2_list.append(item)
+                r2_selected_by_task.setdefault(t_upper, set()).add(cid)
+            elif rnd == 3 and cid:
+                r3_score_by_cid[cid] = sc_pct
+                seen_r3_cids.add(cid)
+            t_all_list.append(item)
+
+        # Also check validation_metrics/<cid>_cluster_summary.json for any completed Round 3 cluster
+        for cid in r3_planned_by_task.get(t_upper, []):
+            csum_p = exp_dir / "validation_metrics" / f"{cid}_cluster_summary.json"
+            if not csum_p.is_file():
+                continue
+            try:
+                csum = json.loads(csum_p.read_text(encoding="utf-8"))
+                t_stats = csum.get("task_stats") or {}
+                c_meta = t_stats.get("cluster_metadata") or {}
+                if cid not in trial_meta_fallback and (c_meta.get("freq_mean") is not None and c_meta.get("ia_mean") is not None):
+                    trial_meta_fallback[cid] = {
+                        "freq_mean": float(c_meta["freq_mean"]),
+                        "ia_mean": float(c_meta["ia_mean"]),
+                        "n_terms": int(t_stats.get("n_targets") or 30),
+                    }
+                try:
+                    dt_cs = datetime.fromisoformat(str(csum.get("completed_at") or ""))
+                except Exception:
+                    dt_cs = None
+                val_oof = (t_stats.get("validation_oof") or t_stats.get("oof_validation_combined") or {}).get("Overall Score")
+                if val_oof is not None and not (isinstance(val_oof, float) and math.isnan(val_oof)):
+                    sc_pct = 100.0 * float(val_oof)
+                    r3_score_by_cid[cid] = sc_pct
+                    if cid not in seen_r3_cids:
+                        t_all_list.append(
+                            {
+                                "trial_id": f"r3__{cid}",
+                                "round": 3,
+                                "task": t_upper,
+                                "cluster_id": cid,
+                                "_score_pct": sc_pct,
+                                "_dt": dt_cs,
+                            }
+                        )
+                        seen_r3_cids.add(cid)
+                if cid not in seen_r3_test_cids:
+                    test_ov = (t_stats.get("test_ensemble_raw") or t_stats.get("test_ensemble") or {}).get("Overall Score")
+                    if test_ov is not None and not (isinstance(test_ov, float) and math.isnan(test_ov)):
+                        t_test_list.append(
+                            {
+                                "cluster_id": cid,
+                                "_score_pct": 100.0 * float(test_ov),
+                                "_dt": dt_cs,
+                            }
+                        )
+                        seen_r3_test_cids.add(cid)
+            except Exception:
+                continue
+
+        if r1_list:
+            r1_trials_by_task[t_upper] = r1_list
+        if r2_list:
+            r2_trials_by_task[t_upper] = r2_list
+        if t_all_list:
+            timeline_trials_by_task[t_upper] = t_all_list
+        if t_test_list:
+            test_timeline_by_task[t_upper] = t_test_list
+
+    if not timeline_trials_by_task:
+        return None
+
+    # Load GO cluster `(freq_mean, ia_mean, n_terms)` map from `clusters.json` for Panel A3
+    cluster_coords: dict[str, dict[str, Any]] = dict(trial_meta_fallback)
+    cand_cjson_paths: list[Path] = []
+    if exp_cfg.get("clustering_dir"):
+        cand_cjson_paths.append(Path(str(exp_cfg["clustering_dir"])) / "clusters.json")
+    if exp_cfg.get("clustering_name") and len(exp_dir.parents) >= 2:
+        cand_cjson_paths.append(exp_dir.parents[1] / "go_clusterings" / str(exp_cfg["clustering_name"]) / "clusters.json")
+
+    for cjson_p in cand_cjson_paths:
+        if cjson_p.is_file():
+            try:
+                raw_c = json.loads(cjson_p.read_text(encoding="utf-8"))
+                for ont_k in ("mf", "bp", "cc"):
+                    t_u = ont_k.upper()
+                    clist = (raw_c.get("ontologies") or {}).get(ont_k, {}).get("clusters", [])
+                    if not r3_planned_by_task.get(t_u) and t_u in planned_tasks:
+                        r3_planned_by_task[t_u] = [str(c["cluster_id"]) for c in clist if c.get("cluster_id")]
+                    for c in clist:
+                        cid = str(c.get("cluster_id") or "")
+                        if cid and c.get("freq_mean") is not None and c.get("ia_mean") is not None:
+                            cluster_coords[cid] = {
+                                "freq_mean": float(c["freq_mean"]),
+                                "ia_mean": float(c["ia_mean"]),
+                                "n_terms": int(c.get("n_terms") or 30),
+                            }
+                break
+            except Exception:
+                continue
+
+    if "DEEPLOC" in planned_tasks:
+        dl_freq, dl_ia = _resolve_deeploc_freq_and_ia(
+            exp_dir.parents[2] if len(exp_dir.parents) >= 3 else None
+        )
+        cluster_coords.setdefault(
+            "deeploc_all",
+            {"freq_mean": float(dl_freq), "ia_mean": float(dl_ia), "n_terms": 15},
+        )
+        if not r3_planned_by_task.get("DEEPLOC"):
+            r3_planned_by_task["DEEPLOC"] = ["deeploc_all"]
+
+    # Fallback for unit tests where neither `experiment_config.json` nor `clusters.json` lists R3 clusters
+    for t_upper in planned_tasks:
+        if not r3_planned_by_task.get(t_upper):
+            seen_c = [
+                str(r.get("cluster_id"))
+                for r in timeline_trials_by_task.get(t_upper, [])
+                if r.get("cluster_id")
+            ]
+            r3_planned_by_task[t_upper] = list(dict.fromkeys(seen_c))
+
+    # Wider 3-row figure:
+    #   Row 0 = Round 1 | Round 2 | spacer | Round 3 (Freq x IA) + colorbar
+    #   Row 1 = Panel B (Task Mean OOF Quality over Wall-Clock Time)
+    #   Row 2 = Panel C (Task Mean Raw Test Quality over Wall-Clock Time)
+    fig = Figure(figsize=(19.2, 13.4), dpi=175, facecolor="#fbfaf8")
+    FigureCanvasAgg(fig)
+    gs = fig.add_gridspec(
+        3,
+        1,
+        left=0.052,
+        right=0.958,
+        top=0.884,
+        bottom=0.056,
+        height_ratios=[1.22, 0.90, 0.90],
+        hspace=0.33,
+    )
+    gs_top = gs[0].subgridspec(
+        1,
+        5,
+        width_ratios=[1.0, 0.96, 0.08, 1.02, 0.036],
+        wspace=0.09,
+    )
+    ax_r1 = fig.add_subplot(gs_top[0, 0])
+    ax_r2 = fig.add_subplot(gs_top[0, 1], sharey=ax_r1)
+    ax_r3 = fig.add_subplot(gs_top[0, 3])
+    cax_r3 = fig.add_subplot(gs_top[0, 4])
+    ax_b = fig.add_subplot(gs[1])
+    ax_c = fig.add_subplot(gs[2], sharex=ax_b)
+
+    for ax in (ax_r1, ax_r2, ax_r3, ax_b, ax_c):
+        ax.set_facecolor("#ffffff")
+        ax.grid(True, which="major", linestyle="-", linewidth=0.65, color="#e5e7eb", zorder=1)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#374151")
+        ax.spines["bottom"].set_color("#374151")
+        ax.spines["left"].set_linewidth(1.1)
+        ax.spines["bottom"].set_linewidth(1.1)
+
+    def _build_round_curves(trials_map: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        curves: list[dict[str, Any]] = []
+        for t_upper in planned_tasks:
+            recs = trials_map.get(t_upper, [])
+            by_cid: dict[str, list[dict[str, Any]]] = {}
+            for r in recs:
+                by_cid.setdefault(str(r["cluster_id"]), []).append(r)
+            for cid, c_recs in sorted(by_cid.items()):
+                c_recs.sort(
+                    key=lambda r: (
+                        r["_dt"] or datetime.min,
+                        str(r.get("trial_id", "")),
+                    )
+                )
+                running_max: list[float] = []
+                cur_best = -1e9
+                for r in c_recs:
+                    cur_best = max(cur_best, float(r["_score_pct"]))
+                    running_max.append(cur_best)
+                xs = list(range(1, len(running_max) + 1))
+                in_r2 = cid in r2_selected_by_task.get(t_upper, set())
+                curves.append(
+                    {
+                        "task": t_upper,
+                        "cluster_id": cid,
+                        "xs": xs,
+                        "ys": running_max,
+                        "in_r2": in_r2,
+                    }
+                )
+        return curves
+
+    r1_curves = _build_round_curves(r1_trials_by_task)
+    r2_curves = _build_round_curves(r2_trials_by_task)
+
+    all_top_scores = [y for c in (*r1_curves, *r2_curves) for y in c["ys"]]
+    has_r1_dotted = any(not c["in_r2"] for c in r1_curves)
+
+    # ==========================================================================
+    # PANEL A1: Round 1 Exploration (all Round 1 clusters rendered as solid lines)
+    # ==========================================================================
+    max_r1_x = max([n_random_configs or 1] + [c["xs"][-1] for c in r1_curves]) if r1_curves else (n_random_configs or 1)
+    for curve in r1_curves:
+        t_u = curve["task"]
+        col = task_palette.get(t_u, "#475569")
+        mk = task_markers.get(t_u, "o")
+        xs, ys = curve["xs"], curve["ys"]
+        ax_r1.plot(
+            xs,
+            ys,
+            color=col,
+            linestyle="-",
+            linewidth=2.1 if len(r1_curves) <= 30 else 1.6,
+            alpha=0.84 if len(r1_curves) <= 30 else 0.68,
+            zorder=3,
+        )
+        ax_r1.scatter(
+            [xs[-1]],
+            [ys[-1]],
+            color=col,
+            marker=mk,
+            s=68 if len(r1_curves) <= 30 else 44,
+            edgecolors="none",
+            alpha=0.94,
+            zorder=4,
+        )
+
+    ax_r1.set_xlim(0.75, max_r1_x + 0.55)
+    if max_r1_x <= 20:
+        ax_r1.set_xticks(list(range(1, max_r1_x + 1)))
+    ax_r1.set_title(
+        f"A1: Round 1 — Exploration ({len(r1_curves)} cluster{'s' if len(r1_curves) != 1 else ''})",
+        fontsize=11.4,
+        fontweight="bold",
+        color="#111827",
+        pad=10,
+    )
+    ax_r1.set_xlabel("Round 1 Parameter Configs Evaluated", fontsize=10.0, fontweight="bold", color="#374151", labelpad=6)
+    ax_r1.set_ylabel("Max OOF Overall Score Seen So Far (%)", fontsize=10.2, fontweight="bold", color="#374151", labelpad=6)
+
+    # ==========================================================================
+    # PANEL A2: Round 2 Refined Ranges (parameter count restarts at 1;
+    #           R1-only clusters held as low-alpha horizontal dotted lines)
+    # ==========================================================================
+    planned_r2_max = max(1, (n_random_configs // 2) + 1) if n_random_configs is not None else 1
+    max_r2_x = max([planned_r2_max] + [c["xs"][-1] for c in r2_curves]) if r2_curves else planned_r2_max
+    r2_right_pad = 1.25 if (r2_curves and len(r2_curves) <= 18) else 0.5
+    r2_x_lo, r2_x_hi = 0.75, max_r2_x + r2_right_pad
+
+    # Draw R1-only clusters (not included in R2) as low-alpha horizontal dotted lines
+    for curve in r1_curves:
+        if curve["in_r2"]:
+            continue
+        t_u = curve["task"]
+        col = task_palette.get(t_u, "#475569")
+        r1_best = curve["ys"][-1]
+        ax_r2.plot(
+            [r2_x_lo, max_r2_x],
+            [r1_best, r1_best],
+            color=col,
+            linestyle=":",
+            linewidth=1.6,
+            alpha=0.38,
+            zorder=2,
+        )
+
+    for curve in r2_curves:
+        t_u = curve["task"]
+        col = task_palette.get(t_u, "#475569")
+        mk = task_markers.get(t_u, "o")
+        xs, ys = curve["xs"], curve["ys"]
+        ax_r2.plot(
+            xs,
+            ys,
+            color=col,
+            linestyle="-",
+            linewidth=2.1 if len(r2_curves) <= 30 else 1.6,
+            alpha=0.84 if len(r2_curves) <= 30 else 0.68,
+            zorder=3,
+        )
+        ax_r2.scatter(
+            [xs[-1]],
+            [ys[-1]],
+            color=col,
+            marker=mk,
+            s=68 if len(r2_curves) <= 30 else 44,
+            edgecolors="none",
+            alpha=0.94,
+            zorder=4,
+        )
+
+    if not r2_curves:
+        ax_r2.text(
+            0.5,
+            0.5,
+            "No Round 2 trials completed yet",
+            transform=ax_r2.transAxes,
+            ha="center",
+            va="center",
+            fontsize=10.2,
+            color="#94a3b8",
+            style="italic",
+        )
+    elif len(r2_curves) <= 18 and all_top_scores:
+        y_span_top = max(4.0, max(all_top_scores) - min(all_top_scores))
+        at_right = [c for c in r2_curves if c["xs"][-1] >= max(1, max_r2_x - 2)]
+        if at_right and len(at_right) <= 12:
+            decollided = _decollide_y_positions([c["ys"][-1] for c in at_right], min_gap=0.042 * y_span_top)
+            for c_item, y_lbl in zip(at_right, decollided):
+                short_lbl = "DeepLoc" if c_item["cluster_id"] == "deeploc_all" else c_item["cluster_id"]
+                ax_r2.text(
+                    c_item["xs"][-1] + 0.14,
+                    y_lbl,
+                    f"{short_lbl} ({c_item['ys'][-1]:.1f}%)",
+                    fontsize=7.3,
+                    color="#374151",
+                    va="center",
+                    ha="left",
+                    zorder=5,
+                )
+
+    ax_r2.set_xlim(r2_x_lo, r2_x_hi)
+    if max_r2_x <= 20:
+        ax_r2.set_xticks(list(range(1, max_r2_x + 1)))
+    ax_r2.tick_params(axis="y", labelleft=False)
+    ax_r2.set_title(
+        f"A2: Round 2 — Refined Ranges ({len(r2_curves)} cluster{'s' if len(r2_curves) != 1 else ''})",
+        fontsize=11.4,
+        fontweight="bold",
+        color="#111827",
+        pad=10,
+    )
+    ax_r2.set_xlabel("Round 2 Parameter Configs Evaluated (restarted)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=6)
+
+    if all_top_scores:
+        ya_min, ya_max = min(all_top_scores), max(all_top_scores)
+        pad_a = max(1.5, 0.08 * (ya_max - ya_min + 1e-6))
+        ax_r1.set_ylim(max(0.0, ya_min - pad_a), min(100.5, ya_max + pad_a))
+
+    # ==========================================================================
+    # PANEL A3: Round 3 Full 5-Split Landscape (X = Freq, Y = IA, Color = Score,
+    #           Gray = Untrained Clusters)
+    # ==========================================================================
+    r3_points: list[dict[str, Any]] = []
+    for t_u in planned_tasks:
+        for cid in r3_planned_by_task.get(t_u, []):
+            coords = cluster_coords.get(cid)
+            if not coords or coords.get("freq_mean") is None or coords.get("ia_mean") is None:
+                continue
+            r3_points.append(
+                {
+                    "task": t_u,
+                    "cluster_id": cid,
+                    "freq": float(coords["freq_mean"]),
+                    "ia": float(coords["ia_mean"]),
+                    "n_terms": int(coords.get("n_terms") or 30),
+                    "score_pct": r3_score_by_cid.get(cid),
+                }
+            )
+
+    r3_trained = [p for p in r3_points if p["score_pct"] is not None]
+    r3_untrained = [p for p in r3_points if p["score_pct"] is None]
+    n_r3_total = sum(len(r3_planned_by_task.get(t, [])) for t in planned_tasks) or len(r3_points)
+    n_r3_done = sum(
+        1
+        for t in planned_tasks
+        for cid in r3_planned_by_task.get(t, [])
+        if cid in r3_score_by_cid
+    )
+
+    base_cmap_r3 = matplotlib.colormaps["plasma"]
+    r3_cmap = LinearSegmentedColormap.from_list(
+        "plasma_r3", base_cmap_r3(np.linspace(0.04, 0.90, 256))
+    )
+    if r3_trained:
+        tr_scores = [float(p["score_pct"]) for p in r3_trained]
+        r3_vmin, r3_vmax = min(tr_scores), max(tr_scores)
+    elif all_top_scores:
+        r3_vmin, r3_vmax = min(all_top_scores), max(all_top_scores)
+    else:
+        r3_vmin, r3_vmax = 40.0, 90.0
+    if r3_vmax - r3_vmin < 2.0:
+        r3_vmin = max(0.0, r3_vmin - 2.0)
+        r3_vmax = min(100.0, r3_vmax + 2.0)
+    r3_norm = Normalize(vmin=r3_vmin, vmax=r3_vmax)
+
+    def _r3_size(n_terms: int, trained: bool) -> float:
+        frac = max(0.0, min(1.0, (float(n_terms) - 15.0) / 33.0))
+        base_s = 42.0 + frac * 68.0
+        return base_s if trained else 0.72 * base_s
+
+    if r3_points:
+        ax_r3.set_facecolor("#f4f6f9")
+        ax_r3.grid(True, which="major", linestyle="-", linewidth=0.7, color="white", alpha=0.95, zorder=1)
+        # Untrained clusters in neutral gray
+        for t_u in planned_tasks:
+            sub_u = [p for p in r3_untrained if p["task"] == t_u]
+            if not sub_u:
+                continue
+            ax_r3.scatter(
+                [p["freq"] for p in sub_u],
+                [p["ia"] for p in sub_u],
+                s=[_r3_size(p["n_terms"], trained=False) for p in sub_u],
+                color="#94a3b8",
+                alpha=0.45,
+                marker=task_markers.get(t_u, "o"),
+                edgecolors="none",
+                zorder=2,
+            )
+
+        # Trained Round 3 clusters colored by Overall Score (%)
+        for t_u in planned_tasks:
+            sub_tr = sorted(
+                [p for p in r3_trained if p["task"] == t_u],
+                key=lambda x: float(x["score_pct"]),
+            )
+            if not sub_tr:
+                continue
+            ax_r3.scatter(
+                [p["freq"] for p in sub_tr],
+                [p["ia"] for p in sub_tr],
+                c=[float(p["score_pct"]) for p in sub_tr],
+                s=[_r3_size(p["n_terms"], trained=True) for p in sub_tr],
+                cmap=r3_cmap,
+                norm=r3_norm,
+                marker=task_markers.get(t_u, "o"),
+                alpha=0.93,
+                edgecolors="none",
+                zorder=5 if t_u == "DEEPLOC" else 4,
+            )
+
+        ax_r3.set_xscale("log")
+        ax_r3.grid(True, which="minor", axis="x", linestyle=":", linewidth=0.45, color="#e2e8f0", zorder=1)
+    else:
+        ax_r3.text(
+            0.5,
+            0.5,
+            "No Round 3 cluster coordinates available",
+            transform=ax_r3.transAxes,
+            ha="center",
+            va="center",
+            fontsize=10.0,
+            color="#94a3b8",
+            style="italic",
+        )
+
+    ax_r3.set_title(
+        f"A3: Round 3 — Full 5-Split ({n_r3_done}/{n_r3_total} trained)",
+        fontsize=11.4,
+        fontweight="bold",
+        color="#111827",
+        pad=10,
+    )
+    ax_r3.set_xlabel("Cluster Mean Frequency (log scale)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=6)
+    ax_r3.set_ylabel("Mean Information Accretion (IA)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
+
+    sm_r3 = cm.ScalarMappable(norm=r3_norm, cmap=r3_cmap)
+    sm_r3.set_array([])
+    cbar_r3 = fig.colorbar(sm_r3, cax=cax_r3, orientation="vertical")
+    cbar_r3.outline.set_linewidth(0.75)
+    cbar_r3.outline.set_edgecolor("#475569")
+    cbar_r3.ax.tick_params(labelsize=8.2, colors="#334155", length=2.5, pad=2)
+    cbar_r3.set_label("R3 OOF Overall (%)", fontsize=9.2, fontweight="bold", color="#374151", labelpad=4)
+
+    # Shared top legend: Task colors/shapes + line-style cue + untrained gray marker
+    legend_handles_a: list[Any] = []
+    for t_u in planned_tasks:
+        cids_t = {str(r["cluster_id"]) for r in timeline_trials_by_task.get(t_u, [])}
+        if not cids_t and not r3_planned_by_task.get(t_u):
+            continue
+        col = task_palette.get(t_u, "#475569")
+        mk = task_markers.get(t_u, "o")
+        r1_n = len({c["cluster_id"] for c in r1_curves if c["task"] == t_u})
+        r2_n = len({c["cluster_id"] for c in r2_curves if c["task"] == t_u})
+        r3_t_tot = len(r3_planned_by_task.get(t_u, []))
+        r3_t_done = sum(1 for cid in r3_planned_by_task.get(t_u, []) if cid in r3_score_by_cid)
+        r3_lbl = f", R3:{r3_t_done}/{r3_t_tot}" if r3_t_tot else ""
+        legend_handles_a.append(
+            Line2D(
+                [0],
+                [0],
+                color=col,
+                marker=mk,
+                markersize=7,
+                linewidth=2.2,
+                label=f"{task_display.get(t_u, t_u)} (R1:{r1_n}, R2:{r2_n}{r3_lbl})",
+            )
+        )
+    if has_r1_dotted:
+        legend_handles_a.append(
+            Line2D([0], [0], color="#475569", linestyle="-", linewidth=2.1, label="Active in round")
+        )
+        legend_handles_a.append(
+            Line2D([0], [0], color="#475569", linestyle=":", linewidth=1.7, alpha=0.55, label="R1 only → R3")
+        )
+    if r3_untrained:
+        legend_handles_a.append(
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="none",
+                markerfacecolor="#94a3b8",
+                markeredgecolor="none",
+                alpha=0.65,
+                markersize=7.0,
+                label="Untrained in R3",
+            )
+        )
+    if legend_handles_a:
+        fig.legend(
+            handles=legend_handles_a,
+            loc="upper center",
+            bbox_to_anchor=(0.505, 0.933),
+            ncol=len(legend_handles_a),
+            fontsize=8.6,
+            frameon=True,
+            facecolor="#ffffff",
+            edgecolor="#e5e7eb",
+            framealpha=0.96,
+            columnspacing=1.1,
+        )
+
+    # ==========================================================================
+    # PANEL B: Task-Level Mean Best OOF Score Trajectory Over Wall-Clock Time
+    #          (Includes Rounds 1, 2, and Round 3 full 5-split completions)
+    # ==========================================================================
+    task_time_series: dict[str, tuple[list[datetime], list[float]]] = {}
+    all_dts: list[datetime] = []
+    all_b_scores: list[float] = []
+
+    for t_upper in planned_tasks:
+        recs = [r for r in timeline_trials_by_task.get(t_upper, []) if r["_dt"] is not None]
+        if not recs:
+            continue
+        recs.sort(key=lambda r: (r["_dt"], int(r.get("round", 1)), str(r.get("trial_id", ""))))
+        best_by_cid: dict[str, float] = {}
+        dts_t: list[datetime] = []
+        means_t: list[float] = []
+
+        for r in recs:
+            cid = str(r["cluster_id"])
+            sc = float(r["_score_pct"])
+            rnd = int(r.get("round", 1))
+            if rnd == 3:
+                # Round 3 evaluates the definitive 5-split OOF validation score for `cid`
+                best_by_cid[cid] = sc
+            elif cid not in best_by_cid or sc > best_by_cid[cid]:
+                best_by_cid[cid] = sc
+            mean_best = float(np.mean(list(best_by_cid.values())))
+            dts_t.append(r["_dt"])
+            means_t.append(mean_best)
+
+        task_time_series[t_upper] = (dts_t, means_t)
+        all_dts.extend(dts_t)
+        all_b_scores.extend(means_t)
+
+    if all_dts:
+        global_max_dt = max(all_dts)
+        global_min_dt = min(all_dts)
+        dt_span_sec = max(60.0, (global_max_dt - global_min_dt).total_seconds())
+
+        end_labels_b: list[tuple[str, datetime, float, str]] = []
+        for t_u, (dts_t, means_t) in task_time_series.items():
+            col = task_palette.get(t_u, "#475569")
+            mk = task_markers.get(t_u, "o")
+            ax_b.plot(dts_t, means_t, color=col, linewidth=2.5, alpha=0.90, zorder=3)
+            ax_b.scatter(dts_t, means_t, color=col, marker=mk, s=22, alpha=0.55, edgecolors="none", zorder=3)
+            ax_b.scatter([dts_t[-1]], [means_t[-1]], color=col, marker=mk, s=95, edgecolors="none", zorder=5)
+            if (global_max_dt - dts_t[-1]).total_seconds() > 0.03 * dt_span_sec:
+                ax_b.plot(
+                    [dts_t[-1], global_max_dt],
+                    [means_t[-1], means_t[-1]],
+                    color=col,
+                    linestyle=":",
+                    linewidth=1.6,
+                    alpha=0.65,
+                    zorder=2,
+                )
+                end_labels_b.append((t_u, global_max_dt, means_t[-1], col))
+            else:
+                end_labels_b.append((t_u, dts_t[-1], means_t[-1], col))
+
+        if end_labels_b and all_b_scores:
+            yb_span = max(4.0, max(all_b_scores) - min(all_b_scores))
+            y_decol_b = _decollide_y_positions([e[2] for e in end_labels_b], min_gap=0.055 * yb_span)
+            x_offset = timedelta(seconds=0.012 * dt_span_sec)
+            for (t_u, x_dt, raw_y, col), adj_y in zip(end_labels_b, y_decol_b):
+                ax_b.text(
+                    x_dt + x_offset,
+                    adj_y,
+                    f"{task_display.get(t_u, t_u)}  {raw_y:.1f}%",
+                    fontsize=9.0,
+                    fontweight="bold",
+                    color=col,
+                    va="center",
+                    ha="left",
+                    zorder=5,
+                )
+
+        ax_b.set_xlim(
+            global_min_dt - timedelta(seconds=0.02 * dt_span_sec),
+            global_max_dt + timedelta(seconds=0.10 * dt_span_sec),
+        )
+        locator = mdates.AutoDateLocator(minticks=4, maxticks=10)
+        formatter = mdates.ConciseDateFormatter(locator)
+        ax_b.xaxis.set_major_locator(locator)
+        ax_b.xaxis.set_major_formatter(formatter)
+
+        if all_b_scores:
+            yb_min, yb_max = min(all_b_scores), max(all_b_scores)
+            pad_b = max(1.8, 0.10 * (yb_max - yb_min + 1e-6))
+            ax_b.set_ylim(max(0.0, yb_min - pad_b), min(100.5, yb_max + pad_b))
+
+    ax_b.set_title(
+        "B: Task Mean OOF Validation Quality Over Wall-Clock Time (Mean Across Evaluated Clusters Seen So Far)",
+        fontsize=11.6,
+        fontweight="bold",
+        color="#111827",
+        pad=9,
+    )
+    ax_b.set_ylabel("Task Mean Best OOF Overall (%)", fontsize=10.2, fontweight="bold", color="#374151", labelpad=6)
+
+    # ==========================================================================
+    # PANEL C: Task-Level Mean Raw Test Score Trajectory Over Wall-Clock Time
+    #          (Round 3 Completed Clusters, aligned to Panel B's wall-clock X axis)
+    # ==========================================================================
+    test_time_series: dict[str, tuple[list[datetime], list[float]]] = {}
+    all_c_dts: list[datetime] = []
+    all_c_scores: list[float] = []
+
+    for t_upper in planned_tasks:
+        recs_c = [r for r in test_timeline_by_task.get(t_upper, []) if r["_dt"] is not None]
+        if not recs_c:
+            continue
+        recs_c.sort(key=lambda r: (r["_dt"], str(r.get("cluster_id", ""))))
+        test_by_cid: dict[str, float] = {}
+        dts_c: list[datetime] = []
+        means_c: list[float] = []
+
+        for r in recs_c:
+            cid = str(r["cluster_id"])
+            test_by_cid[cid] = float(r["_score_pct"])
+            dts_c.append(r["_dt"])
+            means_c.append(float(np.mean(list(test_by_cid.values()))))
+
+        test_time_series[t_upper] = (dts_c, means_c)
+        all_c_dts.extend(dts_c)
+        all_c_scores.extend(means_c)
+
+    if test_time_series and (all_dts or all_c_dts):
+        ref_max_dt = max([*(all_dts or []), *all_c_dts])
+        ref_min_dt = min([*(all_dts or []), *all_c_dts])
+        ref_span_sec = max(60.0, (ref_max_dt - ref_min_dt).total_seconds())
+
+        end_labels_c: list[tuple[str, datetime, float, str]] = []
+        for t_u, (dts_c, means_c) in test_time_series.items():
+            col = task_palette.get(t_u, "#475569")
+            mk = task_markers.get(t_u, "o")
+            ax_c.plot(dts_c, means_c, color=col, linewidth=2.5, alpha=0.90, zorder=3)
+            ax_c.scatter(dts_c, means_c, color=col, marker=mk, s=26, alpha=0.65, edgecolors="none", zorder=3)
+            ax_c.scatter([dts_c[-1]], [means_c[-1]], color=col, marker=mk, s=95, edgecolors="none", zorder=5)
+            if (ref_max_dt - dts_c[-1]).total_seconds() > 0.03 * ref_span_sec:
+                ax_c.plot(
+                    [dts_c[-1], ref_max_dt],
+                    [means_c[-1], means_c[-1]],
+                    color=col,
+                    linestyle=":",
+                    linewidth=1.6,
+                    alpha=0.65,
+                    zorder=2,
+                )
+                end_labels_c.append((t_u, ref_max_dt, means_c[-1], col))
+            else:
+                end_labels_c.append((t_u, dts_c[-1], means_c[-1], col))
+
+        if end_labels_c and all_c_scores:
+            yc_span = max(4.0, max(all_c_scores) - min(all_c_scores))
+            y_decol_c = _decollide_y_positions([e[2] for e in end_labels_c], min_gap=0.060 * yc_span)
+            x_offset_c = timedelta(seconds=0.012 * ref_span_sec)
+            for (t_u, x_dt, raw_y, col), adj_y in zip(end_labels_c, y_decol_c):
+                ax_c.text(
+                    x_dt + x_offset_c,
+                    adj_y,
+                    f"{task_display.get(t_u, t_u)}  {raw_y:.1f}%",
+                    fontsize=9.0,
+                    fontweight="bold",
+                    color=col,
+                    va="center",
+                    ha="left",
+                    zorder=5,
+                )
+
+        if all_c_scores:
+            yc_min, yc_max = min(all_c_scores), max(all_c_scores)
+            pad_c = max(1.8, 0.12 * (yc_max - yc_min + 1e-6))
+            ax_c.set_ylim(max(0.0, yc_min - pad_c), min(100.5, yc_max + pad_c))
+        if not all_dts:
+            ax_c.set_xlim(
+                ref_min_dt - timedelta(seconds=0.02 * ref_span_sec),
+                ref_max_dt + timedelta(seconds=0.10 * ref_span_sec),
+            )
+            locator_c = mdates.AutoDateLocator(minticks=4, maxticks=10)
+            ax_c.xaxis.set_major_locator(locator_c)
+            ax_c.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator_c))
+    else:
+        ax_c.text(
+            0.5,
+            0.5,
+            "No Round 3 test evaluations completed yet (Rounds 1–2 are validation-only)",
+            transform=ax_c.transAxes,
+            ha="center",
+            va="center",
+            fontsize=10.2,
+            color="#94a3b8",
+            style="italic",
+        )
+
+    ax_c.set_title(
+        "C: Task Mean Raw Test Quality Over Wall-Clock Time (Round 3 Completed Clusters)",
+        fontsize=11.6,
+        fontweight="bold",
+        color="#111827",
+        pad=9,
+    )
+    ax_c.set_xlabel("Date / Time (Trial / Cluster Completion Timestamp)", fontsize=10.2, fontweight="bold", color="#374151", labelpad=6)
+    ax_c.set_ylabel("Task Mean Raw Test Overall (%)", fontsize=10.2, fontweight="bold", color="#374151", labelpad=6)
+
+    total_opt_trials = sum(len(v) for v in (*r1_trials_by_task.values(), *r2_trials_by_task.values()))
+    fig.suptitle(
+        f"Phase 2 Hyperparameter Optimization & Full Training Progress "
+        f"({total_opt_trials} R1+R2 trials · {n_r3_done}/{n_r3_total} R3 clusters)\n"
+        f"{exp_dir.name}",
+        fontsize=12.6,
+        fontweight="bold",
+        color="#111827",
+        y=0.978,
+    )
+
+    tmp_png = unique_tmp_path(dest_path, suffix_ext=".png")
+    fig.savefig(tmp_png, dpi=175)
+    os.replace(tmp_png, dest_path)
+    return dest_path
+
+
+def _format_hp_bound(val: float, ptype: str, param_name: str) -> str:
+    if param_name == "ntrees":
+        if abs(val) >= 1000:
+            k = val / 1000.0
+            return f"{int(round(k))}k" if abs(k - round(k)) < 0.05 else f"{k:.1f}k"
+        return f"{int(round(val))}"
+    if ptype == "int":
+        return f"{int(round(val))}"
+    if ptype == "discrete_choice":
+        return f"{int(round(val))}" if abs(val - round(val)) < 1e-6 else f"{val:g}"
+    if abs(val) >= 10:
+        return f"{val:.1f}"
+    if abs(val) >= 1:
+        return f"{val:.2f}".rstrip("0").rstrip(".")
+    return f"{val:.3f}".rstrip("0").rstrip(".")
+
+
+def plot_phase2_hyperparameter_spaces(
+    exp_dir: Path,
+    planned_tasks: list[str] | None = None,
+    out_path: Path | None = None,
+) -> Path | None:
+    """
+    Render a compact interpretability figure (`figures/phase2_hyperparameter_spaces.png`)
+    designed to be readable without zooming in:
+
+      - Columns: narrower columns, one per macro-task (`MF`, `BP`, `CC`, `DEEPLOC`).
+      - Rows: one row per hyperparameter from `base_hyperparameter_space` with large
+        parameter names on the left and only `min` / `max` values shown (no full X-axis
+        bar under every cell).
+      - Horizontal boxplot: reduced range found by Round 1 top-ranked experiments
+        (`box = [top_min, top_max]` + median; `whiskers` = Round 2 refined range).
+      - Dots: Round 1 and Round 2 attempts plotted together with vertical Y-jitter,
+        all sharing a single global `Overall Score (%)` colorscale.
+    """
+    import matplotlib.cm as cm
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch, Rectangle
+
+    exp_dir = Path(exp_dir)
+    exp_cfg_p = exp_dir / "experiment_config.json"
+    exp_cfg: dict[str, Any] = {}
+    if exp_cfg_p.is_file():
+        try:
+            exp_cfg = json.loads(exp_cfg_p.read_text(encoding="utf-8"))
+        except Exception:
+            exp_cfg = {}
+
+    if planned_tasks is None:
+        planned_tasks = [
+            str(t).upper() for t in exp_cfg.get("planned_tasks", ["MF", "BP", "CC", "DEEPLOC"])
+        ]
+    else:
+        planned_tasks = [str(t).upper() for t in planned_tasks]
+
+    dest_path = out_path or (exp_dir / "figures" / "phase2_hyperparameter_spaces.png")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Unify `lr_exponent` + `lr_base` into a single `lr` row (log-scaled X axis)
+    param_names: list[str] = []
+    param_types: dict[str, str] = {}
+    for p in base_hyperparameter_space["ranges"].keys():
+        if p == "lr_exponent":
+            param_names.append("lr")
+            param_types["lr"] = "float"
+        elif p == "lr_base":
+            continue
+        else:
+            param_names.append(p)
+            param_types[p] = base_hyperparameter_space["types"][p]
+
+    log_scale_params = {"lr"}
+    exp_rng = base_hyperparameter_space["ranges"]["lr_exponent"]
+    base_rng = base_hyperparameter_space["ranges"]["lr_base"]
+    lr_orig_min = float(min(base_rng)) * (10.0 ** (-int(max(exp_rng))))
+    lr_orig_max = float(max(base_rng)) * (10.0 ** (-int(min(exp_rng))))
+
+    param_display = {
+        "max_depth": "Max Depth",
+        "min_data_in_leaf": "Min Data / Leaf",
+        "min_gain_to_split": "Min Gain to Split",
+        "max_bin": "Max Bin",
+        "lr": "Learning Rate",
+        "lambda_l2": "Lambda L2",
+        "gd_steps": "GD Steps",
+        "colsample": "Colsample",
+        "subsample": "Subsample",
+        "ntrees": "N Trees",
+        "es": "Early Stopping",
+        "Random Falses Min Perc": "Rand. Falses %",
+    }
+
+    task_palette = {
+        "MF": "#1f77b4",
+        "BP": "#2a9d8f",
+        "CC": "#e76f51",
+        "DEEPLOC": "#7c3aed",
+    }
+    task_display = {
+        "MF": "MF",
+        "BP": "BP",
+        "CC": "CC",
+        "DEEPLOC": "DeepLoc",
+    }
+
+    # Load Round 1 & Round 2 trials together and Round 2 refined spaces per task
+    trials_by_task: dict[str, list[dict[str, Any]]] = {}
+    r2_space_by_task: dict[str, dict[str, Any] | None] = {}
+    all_global_scores: list[float] = []
+
+    for t_upper in planned_tasks:
+        recs = load_completed_task_trials(exp_dir, t_upper, rounds_filter={1, 2})
+        t_list: list[dict[str, Any]] = []
+        for rec in recs:
+            ov = (rec.get("oof_validation") or {}).get("Overall Score")
+            if ov is None or (isinstance(ov, float) and math.isnan(ov)):
+                continue
+            scfg = normalize_sampled_config(rec.get("sampled_config") or {})
+            if not scfg:
+                continue
+            sc_pct = 100.0 * float(ov)
+            t_list.append(
+                {
+                    "round": int(rec.get("round", 1)),
+                    "trial_id": str(rec.get("trial_id", "")),
+                    "score_pct": sc_pct,
+                    "params": scfg,
+                }
+            )
+            all_global_scores.append(sc_pct)
+        trials_by_task[t_upper] = t_list
+
+        sp_path = exp_dir / "optimization" / f"round2_space_{t_upper}.json"
+        if sp_path.is_file():
+            try:
+                r2_space_by_task[t_upper] = json.loads(sp_path.read_text(encoding="utf-8"))
+            except Exception:
+                r2_space_by_task[t_upper] = None
+        else:
+            r2_space_by_task[t_upper] = None
+
+    if not all_global_scores:
+        return None
+
+    def _extract_box_stats(t_upper: str, param: str) -> dict[str, Any] | None:
+        sp_doc = r2_space_by_task.get(t_upper)
+        if not sp_doc:
+            return None
+        p_diags = (sp_doc.get("diagnostics") or {}).get("parameters") or {}
+        ref_ranges = (sp_doc.get("refined_space") or {}).get("ranges") or {}
+
+        if param == "lr":
+            e_d = p_diags.get("lr_exponent")
+            b_d = p_diags.get("lr_base")
+            e_ref = ref_ranges.get("lr_exponent")
+            b_ref = ref_ranges.get("lr_base")
+            if not (e_d or e_ref) or not (b_d or b_ref):
+                return None
+
+            def _pair_bounds(d_obj: dict[str, Any] | None, r_obj: list | None) -> tuple[float, float, float, float]:
+                if d_obj:
+                    t_lo, t_hi = float(d_obj["top_min"]), float(d_obj["top_max"])
+                    rr = d_obj.get("refined_range") or r_obj or [t_lo, t_hi]
+                    r_lo, r_hi = float(min(rr)), float(max(rr))
+                else:
+                    vals = [float(x) for x in (r_obj or [])]
+                    t_lo = r_lo = min(vals)
+                    t_hi = r_hi = max(vals)
+                return t_lo, t_hi, r_lo, r_hi
+
+            et_lo, et_hi, er_lo, er_hi = _pair_bounds(e_d, e_ref)
+            bt_lo, bt_hi, br_lo, br_hi = _pair_bounds(b_d, b_ref)
+            top_min = bt_lo * (10.0 ** (-et_hi))
+            top_max = bt_hi * (10.0 ** (-et_lo))
+            ref_min = br_lo * (10.0 ** (-er_hi))
+            ref_max = br_hi * (10.0 ** (-er_lo))
+
+            n_top = int((sp_doc.get("diagnostics") or {}).get("n_top_selected", 0) or 0)
+            ranking = sp_doc.get("config_ranking") or []
+            top_vals: list[float] = []
+            if n_top > 0 and ranking:
+                for rk in ranking[:n_top]:
+                    p_dict = rk.get("parameters") or {}
+                    if p_dict.get("lr") is not None:
+                        top_vals.append(float(p_dict["lr"]))
+                    elif p_dict.get("lr_base") is not None and p_dict.get("lr_exponent") is not None:
+                        top_vals.append(float(p_dict["lr_base"]) * (10.0 ** (-int(round(p_dict["lr_exponent"])))))
+            median_val = float(np.median(top_vals)) if top_vals else math.sqrt(max(1e-12, top_min * top_max))
+            return {
+                "top_min": top_min,
+                "top_max": top_max,
+                "ref_min": ref_min,
+                "ref_max": ref_max,
+                "median": median_val,
+            }
+
+        p_d = p_diags.get(param)
+        ref_spec = ref_ranges.get(param)
+        if not p_d and not ref_spec:
+            return None
+
+        ptype = param_types[param]
+        if p_d:
+            top_min = float(p_d["top_min"])
+            top_max = float(p_d["top_max"])
+            if ptype == "discrete_choice":
+                choices = [float(x) for x in (p_d.get("refined_choices") or ref_spec or [top_min, top_max])]
+                ref_min = min(choices)
+                ref_max = max(choices)
+            else:
+                rr = p_d.get("refined_range") or ref_spec or [top_min, top_max]
+                ref_min = float(min(rr))
+                ref_max = float(max(rr))
+        else:
+            vals_ref = [float(x) for x in ref_spec]
+            top_min = ref_min = min(vals_ref)
+            top_max = ref_max = max(vals_ref)
+
+        n_top = int((sp_doc.get("diagnostics") or {}).get("n_top_selected", 0) or 0)
+        ranking = sp_doc.get("config_ranking") or []
+        top_vals: list[float] = []
+        if n_top > 0 and ranking:
+            for rk in ranking[:n_top]:
+                pv = (rk.get("parameters") or {}).get(param)
+                if pv is not None:
+                    top_vals.append(float(pv))
+        median_val = float(np.median(top_vals)) if top_vals else 0.5 * (top_min + top_max)
+
+        return {
+            "top_min": top_min,
+            "top_max": top_max,
+            "ref_min": ref_min,
+            "ref_max": ref_max,
+            "median": median_val,
+        }
+
+    # Precompute shared X-axis limits per hyperparameter row
+    row_xlims: dict[str, tuple[float, float, float, float]] = {}
+    for param in param_names:
+        if param == "lr":
+            orig_min, orig_max = lr_orig_min, lr_orig_max
+        else:
+            orig_spec = [float(x) for x in base_hyperparameter_space["ranges"][param]]
+            orig_min, orig_max = min(orig_spec), max(orig_spec)
+        x_lo, x_hi = orig_min, orig_max
+        for t_upper in planned_tasks:
+            if t_upper == "DEEPLOC" and param == "Random Falses Min Perc":
+                continue
+            bstats = _extract_box_stats(t_upper, param)
+            if bstats is not None:
+                x_lo = min(x_lo, bstats["ref_min"], bstats["top_min"])
+                x_hi = max(x_hi, bstats["ref_max"], bstats["top_max"])
+            for tr in trials_by_task.get(t_upper, []):
+                if param in tr["params"] and tr["params"][param] is not None:
+                    v = float(tr["params"][param])
+                    if param in log_scale_params and v <= 0.0:
+                        continue
+                    x_lo = min(x_lo, v)
+                    x_hi = max(x_hi, v)
+        if param in log_scale_params:
+            log_span = max(1e-6, math.log10(orig_max) - math.log10(orig_min))
+            row_xlims[param] = (
+                10.0 ** (math.log10(x_lo) - 0.06 * log_span),
+                10.0 ** (math.log10(x_hi) + 0.06 * log_span),
+                orig_min,
+                orig_max,
+            )
+        else:
+            orig_span = max(1e-6, orig_max - orig_min)
+            pad = 0.055 * orig_span
+            row_xlims[param] = (x_lo - pad, x_hi + pad, orig_min, orig_max)
+
+    # Single shared colorscale across ALL macro-tasks
+    base_cmap = matplotlib.colormaps["plasma"]
+    score_cmap = LinearSegmentedColormap.from_list(
+        "plasma_rich", base_cmap(np.linspace(0.04, 0.92, 256))
+    )
+    g_min = float(min(all_global_scores))
+    g_max = float(max(all_global_scores))
+    extend_mode = "neither"
+    vmin = g_min
+    if len(all_global_scores) >= 12:
+        q25, q75 = np.percentile(all_global_scores, [25, 75])
+        tukey_lo = float(q25 - 1.5 * (q75 - q25))
+        if g_min < tukey_lo - 2.0 and g_max > tukey_lo + 1.0:
+            vmin = tukey_lo
+            extend_mode = "min"
+    if g_max - vmin < 0.5:
+        vmin = max(0.0, vmin - 0.5)
+        g_max = min(100.0, g_max + 0.5)
+    shared_norm = Normalize(vmin=vmin, vmax=g_max)
+
+    # Compact, narrower dimensions so everything is readable without zooming in
+    n_rows = len(param_names)
+    n_cols = max(1, len(planned_tasks))
+    fig_w = max(7.2, 1.85 * n_cols + 2.45)
+    fig_h = 0.58 * n_rows + 2.15
+
+    fig = Figure(figsize=(fig_w, fig_h), dpi=165, facecolor="#fbfaf8")
+    FigureCanvasAgg(fig)
+    gs = fig.add_gridspec(
+        n_rows,
+        n_cols,
+        left=0.205,
+        right=0.975,
+        top=0.868,
+        bottom=0.095,
+        hspace=0.40,
+        wspace=0.11,
+    )
+
+    def _deterministic_jitter(key: str, amplitude: float = 0.22) -> float:
+        h = 2166136261
+        for ch in key:
+            h ^= ord(ch)
+            h = (h * 16777619) & 0xFFFFFFFF
+        frac = (h % 10001) / 10000.0
+        return (2.0 * frac - 1.0) * amplitude
+
+    for r_idx, param in enumerate(param_names):
+        ptype = param_types[param]
+        is_log = param in log_scale_params
+        xlim_lo, xlim_hi, orig_min, orig_max = row_xlims[param]
+        orig_span = max(1e-6, orig_max - orig_min)
+        if param == "lr":
+            orig_lo_s = f"{orig_min:.0e}".replace("e-0", "e-")
+            orig_hi_s = f"{orig_max:g}"
+        else:
+            orig_lo_s = _format_hp_bound(orig_min, ptype, param)
+            orig_hi_s = _format_hp_bound(orig_max, ptype, param)
+
+        for c_idx, t_upper in enumerate(planned_tasks):
+            ax = fig.add_subplot(gs[r_idx, c_idx])
+            t_col = task_palette.get(t_upper, "#334155")
+
+            ax.set_facecolor("#f4f6f9")
+            for sp_name in ("top", "right", "bottom", "left"):
+                ax.spines[sp_name].set_visible(False)
+            if is_log:
+                ax.set_xscale("log")
+            ax.set_xlim(xlim_lo, xlim_hi)
+            ax.set_ylim(-0.52, 0.52)
+            ax.set_xticks([])
+            ax.set_xticks([], minor=True)
+            ax.set_yticks([])
+            ax.tick_params(axis="x", which="both", bottom=False, top=False, labelbottom=False)
+
+            # Column header on top row
+            if r_idx == 0:
+                n_tr = len(trials_by_task.get(t_upper, []))
+                ax.set_title(
+                    f"{task_display.get(t_upper, t_upper)} ({n_tr})",
+                    fontsize=11.8,
+                    fontweight="bold",
+                    color=t_col,
+                    pad=10,
+                )
+
+            # Large parameter name on the left of the first column
+            if c_idx == 0:
+                ax.text(
+                    -0.08,
+                    0.50,
+                    param_display.get(param, param),
+                    transform=ax.transAxes,
+                    ha="right",
+                    va="center",
+                    fontsize=11.0,
+                    fontweight="bold",
+                    color="#111827",
+                )
+
+            # DeepLoc does not use Random Falses Min Perc (no RNS)
+            if t_upper == "DEEPLOC" and param == "Random Falses Min Perc":
+                ax.set_facecolor("#f8fafc")
+                ax.text(
+                    0.5,
+                    0.5,
+                    "N/A",
+                    transform=ax.transAxes,
+                    ha="center",
+                    va="center",
+                    fontsize=9.2,
+                    color="#94a3b8",
+                    style="italic",
+                )
+                continue
+
+            # Highlight original [orig_min, orig_max] domain track & show only min / max values
+            ax.axvspan(orig_min, orig_max, color="#ffffff", alpha=1.0, zorder=0)
+            ax.axvline(orig_min, color="#cbd5e1", linestyle="-", linewidth=0.9, zorder=1)
+            ax.axvline(orig_max, color="#cbd5e1", linestyle="-", linewidth=0.9, zorder=1)
+
+            x_trans = ax.get_xaxis_transform()
+            ax.text(
+                orig_min,
+                -0.05,
+                orig_lo_s,
+                transform=x_trans,
+                ha="left",
+                va="top",
+                fontsize=7.8,
+                color="#64748b",
+                fontweight="bold",
+            )
+            ax.text(
+                orig_max,
+                -0.05,
+                orig_hi_s,
+                transform=x_trans,
+                ha="right",
+                va="top",
+                fontsize=7.8,
+                color="#64748b",
+                fontweight="bold",
+            )
+
+            # 1. Horizontal boxplot of the Round 1 top-ranked reduced range
+            bstats = _extract_box_stats(t_upper, param)
+            if bstats is not None:
+                ref_min = bstats["ref_min"]
+                ref_max = bstats["ref_max"]
+                top_min = bstats["top_min"]
+                top_max = bstats["top_max"]
+                med = bstats["median"]
+
+                min_vis_w = 0.028 * orig_span
+                if ref_max > ref_min:
+                    ax.plot([ref_min, ref_max], [0.0, 0.0], color="#334155", linewidth=1.35, zorder=2)
+                    cap_h = 0.17
+                    ax.plot([ref_min, ref_min], [-cap_h, cap_h], color="#334155", linewidth=1.35, zorder=2)
+                    ax.plot([ref_max, ref_max], [-cap_h, cap_h], color="#334155", linewidth=1.35, zorder=2)
+
+                box_h = 0.56
+                if is_log:
+                    log_span = max(1e-6, math.log10(orig_max) - math.log10(orig_min))
+                    min_log_w = 0.028 * log_span
+                    log_lo = math.log10(max(1e-12, top_min))
+                    log_hi = math.log10(max(1e-12, top_max))
+                    if (log_hi - log_lo) < min_log_w:
+                        mid_log = 0.5 * (log_lo + log_hi)
+                        draw_x = 10.0 ** (mid_log - 0.5 * min_log_w)
+                        draw_w = (10.0 ** (mid_log + 0.5 * min_log_w)) - draw_x
+                    else:
+                        draw_x = top_min
+                        draw_w = top_max - top_min
+                else:
+                    min_vis_w = 0.028 * orig_span
+                    box_w = top_max - top_min
+                    draw_x = (top_min - 0.5 * min_vis_w) if box_w < min_vis_w else top_min
+                    draw_w = max(box_w, min_vis_w)
+                rect = Rectangle(
+                    (draw_x, -0.5 * box_h),
+                    draw_w,
+                    box_h,
+                    facecolor="#cbd5e1",
+                    alpha=0.55,
+                    edgecolor="#1e293b",
+                    linewidth=1.15,
+                    zorder=3,
+                )
+                ax.add_patch(rect)
+                ax.plot([med, med], [-0.5 * box_h, 0.5 * box_h], color="#0f172a", linewidth=1.9, zorder=4)
+
+            # 2. Combined Round 1 + Round 2 attempt dots with Y-jitter on the shared colorscale
+            pts = [
+                (float(tr["params"][param]), tr["score_pct"], f"{tr['round']}|{tr['trial_id']}")
+                for tr in trials_by_task.get(t_upper, [])
+                if param in tr["params"] and tr["params"][param] is not None
+            ]
+            if pts:
+                pts.sort(key=lambda p: p[1])
+                xs = [p[0] for p in pts]
+                ys = [_deterministic_jitter(f"{p[2]}|{param}", amplitude=0.22) for p in pts]
+                cs = [p[1] for p in pts]
+                ax.scatter(
+                    xs,
+                    ys,
+                    c=cs,
+                    cmap=score_cmap,
+                    norm=shared_norm,
+                    marker="o",
+                    s=30 if len(pts) <= 45 else 22,
+                    alpha=0.88,
+                    edgecolors="none",
+                    zorder=5,
+                )
+
+    # Single shared horizontal colorbar centered at the bottom with clean breathing room
+    cax = fig.add_axes([0.34, 0.042, 0.50, 0.017])
+    sm = cm.ScalarMappable(norm=shared_norm, cmap=score_cmap)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, cax=cax, orientation="horizontal", extend=extend_mode)
+    cbar.outline.set_linewidth(0.8)
+    cbar.outline.set_edgecolor("#475569")
+    cbar.ax.tick_params(labelsize=9.2, colors="#1e293b", length=3, pad=2)
+    cbar.set_label(
+        "OOF Validation Overall Score (%)",
+        fontsize=10.2,
+        fontweight="bold",
+        color="#111827",
+        labelpad=4,
+    )
+
+    legend_handles = [
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="none",
+            markerfacecolor=score_cmap(0.76),
+            markeredgecolor="none",
+            markersize=7.5,
+            label="Attempts (R1 & R2)",
+        ),
+        Patch(
+            facecolor="#cbd5e1",
+            alpha=0.65,
+            edgecolor="#1e293b",
+            linewidth=1.1,
+            label="R1 top-20% box + median",
+        ),
+        Line2D(
+            [0],
+            [0],
+            color="#334155",
+            linewidth=1.5,
+            marker="|",
+            markersize=8,
+            label="R2 refined range (±10%)",
+        ),
+    ]
+    fig.legend(
+        handles=legend_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.59, 0.946),
+        ncol=3,
+        fontsize=9.4,
+        frameon=True,
+        facecolor="#ffffff",
+        edgecolor="#e2e8f0",
+        framealpha=0.96,
+        columnspacing=1.3,
+    )
+
+    fig.suptitle(
+        f"Hyperparameter Space Refinement by Task ({len(all_global_scores)} R1+R2 trials)",
+        fontsize=12.4,
+        fontweight="bold",
+        color="#111827",
+        x=0.59,
+        y=0.983,
+    )
+
+    tmp_png = unique_tmp_path(dest_path, suffix_ext=".png")
+    fig.savefig(tmp_png, dpi=165)
+    os.replace(tmp_png, dest_path)
+    return dest_path
+
+
+

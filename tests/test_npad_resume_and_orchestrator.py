@@ -327,10 +327,56 @@ class TestNPADResumeAndOrchestrator(unittest.TestCase):
             st.last_submit_ts = 1140.0
             st.last_splits_done_at_submit = 0
             st.next_eligible_submit_ts = 0.0
+            st.normal_eligible_submit_ts = 0.0
             prog_after = TaskProgress("MF", clusters_done=1, clusters_total=3, splits_done=2, splits_total=6)
             action4, _ = evaluate_task_action(st, prog_after, None, {"101"}, now_ts=37140.0, cfg=cfg)
             self.assertEqual(action4, "submit")
             self.assertEqual(st.fast_fail_streak, 0)
+
+    def test_orchestrator_busy_cluster_retry_throttling(self) -> None:
+        cfg = OrchestratorConfig(
+            fast_fail_threshold_sec=120,
+            retry_cooldown_sec=120,
+            max_cooldown_sec=600,
+            busy_running_threshold=2,
+            busy_retry_cooldown_sec=7200,
+            max_fast_fails_per_task=3,
+        )
+        prog = TaskProgress("CC", clusters_done=0, clusters_total=3, splits_done=0, splits_total=6)
+        st = TaskSupervisorState(
+            task="CC",
+            job_name="pprism_test_CC",
+            last_job_id="501",
+            last_submit_ts=10000.0,
+            last_splits_done_at_submit=0,
+            fast_fail_streak=2,  # Already near max_fast_fails_per_task=3
+        )
+        # When 2 tasks are already running, a bad-node fast-fail does NOT halt and uses 2h cooldown
+        action, label = evaluate_task_action(
+            st, prog, None, {"501"}, now_ts=10020.0, cfg=cfg, n_running_tasks=2
+        )
+        self.assertEqual(action, "cooldown")
+        self.assertIn("2h00m", label)
+        self.assertIsNone(st.halted_reason)
+        self.assertAlmostEqual(st.next_eligible_submit_ts, 17220.0, places=1)
+
+        # 30 minutes later, still 2 tasks running -> still throttled in cooldown
+        action_still_busy, _ = evaluate_task_action(
+            st, prog, None, {"501"}, now_ts=11820.0, cfg=cfg, n_running_tasks=2
+        )
+        self.assertEqual(action_still_busy, "cooldown")
+
+        # If one running task finishes (n_running_tasks drops to 1) past normal cooldown -> wakes up immediately
+        action_unbusy, _ = evaluate_task_action(
+            st, prog, None, {"501"}, now_ts=11820.0, cfg=cfg, n_running_tasks=1
+        )
+        self.assertEqual(action_unbusy, "submit")
+
+        # If 2 tasks stay running for the full 2h -> eligible again after 7200s
+        action_after_2h, _ = evaluate_task_action(
+            st, prog, None, {"501"}, now_ts=17225.0, cfg=cfg, n_running_tasks=2
+        )
+        self.assertEqual(action_after_2h, "submit")
 
     def test_orchestrator_dry_run_skips_completed_tasks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
