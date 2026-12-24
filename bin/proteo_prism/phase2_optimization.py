@@ -794,6 +794,38 @@ def ensure_round3_task_plan(
     return payload
 
 
+def sort_round3_assignments_by_ia_freq(
+    assignments: list[dict[str, Any]],
+    go_targets_base: Path,
+    *,
+    is_deeploc: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Order Round 3 cluster assignments descending by `ia_mean * freq_mean`
+    (reading `cluster_stats` from `<go_targets_base>/<cluster_id>/meta.json`),
+    so the highest-impact GO clusters are trained first on each Slurm job resume.
+    """
+    if is_deeploc or len(assignments) <= 1:
+        return list(assignments)
+
+    def _priority_key(assign: dict[str, Any]) -> tuple[float, str]:
+        cid = str(assign["cluster_id"])
+        meta_p = Path(go_targets_base) / cid / "meta.json"
+        score = 0.0
+        if meta_p.is_file():
+            try:
+                stats = json.loads(meta_p.read_text(encoding="utf-8")).get("cluster_stats") or {}
+                ia_m = stats.get("ia_mean")
+                fr_m = stats.get("freq_mean")
+                if ia_m is not None and fr_m is not None:
+                    score = float(ia_m) * float(fr_m)
+            except Exception:
+                score = 0.0
+        return (-score, cid)
+
+    return sorted(assignments, key=_priority_key)
+
+
 def rebuild_optimization_trials_tables(
     exp_dir: Path,
     planned_tasks: list[str],

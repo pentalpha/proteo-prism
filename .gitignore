@@ -17,6 +17,8 @@ __pycache__/
 # C extensions
 *.so
 
+*_c*_targets.txt
+
 # Distribution / packaging
 .Python
 build/

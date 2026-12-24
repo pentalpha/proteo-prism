@@ -69,6 +69,7 @@ from proteo_prism.phase2_optimization import (
     plot_phase2_optimization_timeline,
     plot_phase2_round_clusters_map,
     rebuild_optimization_trials_tables,
+    sort_round3_assignments_by_ia_freq,
     unique_tmp_path,
 )
 from proteo_prism.prepared_datasets import (
@@ -1263,8 +1264,18 @@ def run_phase2_experiment(
                     feat_dim = int(X_test_meta.shape[1])
                     del X_test_meta
 
-                    n_c_task = len(r3_plan["assignments"])
-                    for assign in r3_plan["assignments"]:
+                    r3_assignments = sort_round3_assignments_by_ia_freq(
+                        r3_plan["assignments"],
+                        go_targets_base,
+                        is_deeploc=is_deeploc,
+                    )
+                    n_c_task = len(r3_assignments)
+                    if not is_deeploc and n_c_task > 1:
+                        print(
+                            f"  [Round 3 ordering] Sorted {n_c_task} {base_ont} clusters descending by (ia_mean * freq_mean); "
+                            f"top 5: {[a['cluster_id'] for a in r3_assignments[:5]]}"
+                        )
+                    for assign in r3_assignments:
                         cid = str(assign["cluster_id"])
                         group_key = (
                             "DEEPLOC"

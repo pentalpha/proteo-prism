@@ -416,6 +416,29 @@ class TestPhase2Optimization(unittest.TestCase):
             p1_sig["active_splits"] = [0, 4]
             self.assertIsNone(find_matching_incomplete_experiment(root, p1_sig, ["BP"]))
 
+    def test_sort_round3_assignments_by_ia_freq(self) -> None:
+        from proteo_prism.phase2_optimization import sort_round3_assignments_by_ia_freq
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            stats_by_cid = {
+                "bp_c00": {"ia_mean": 1.0, "freq_mean": 50.0},    # 50
+                "bp_c01": {"ia_mean": 3.5, "freq_mean": 200.0},   # 700 (highest)
+                "bp_c02": {"ia_mean": 2.0, "freq_mean": 120.0},   # 240 (second)
+            }
+            for cid, st in stats_by_cid.items():
+                d = base / cid
+                d.mkdir()
+                (d / "meta.json").write_text(json.dumps({"cluster_stats": st}), encoding="utf-8")
+
+            assignments = [{"cluster_id": c} for c in ["bp_c00", "bp_c01", "bp_c02"]]
+            ordered = sort_round3_assignments_by_ia_freq(assignments, base, is_deeploc=False)
+            self.assertEqual([a["cluster_id"] for a in ordered], ["bp_c01", "bp_c02", "bp_c00"])
+
+            # DeepLoc is returned unchanged
+            dl = [{"cluster_id": "deeploc_all"}]
+            self.assertEqual(sort_round3_assignments_by_ia_freq(dl, base, is_deeploc=True), dl)
+
 
 if __name__ == "__main__":
     unittest.main()
