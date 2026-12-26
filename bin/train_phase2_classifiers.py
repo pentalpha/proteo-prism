@@ -65,6 +65,7 @@ from proteo_prism.phase2_optimization import (
     estimate_cluster_valid_proteins_by_split,
     evaluate_full_ontology_raw_test_metrics,
     load_completed_task_trials,
+    plot_final_qualities,
     plot_phase2_hyperparameter_spaces,
     plot_phase2_optimization_timeline,
     plot_phase2_round_clusters_map,
@@ -270,6 +271,11 @@ def plot_phase2_optimization_progression(
             planned_tasks=planned_tasks,
             n_random_configs=n_random_configs,
             out_path=out_path,
+        )
+        plot_final_qualities(
+            exp_dir=exp_dir,
+            planned_tasks=planned_tasks,
+            out_path=out_path.parent / "final_qualities.png",
         )
         plot_phase2_hyperparameter_spaces(
             exp_dir=exp_dir,

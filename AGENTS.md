@@ -1,3 +1,92 @@
+# Protein Prism
+
+## General Definition
+
+### Inputs
+
+#### Protein Language Model Embeddings
+One or multiple (concatenation) of the following:
+- Mean Pooling
+- PoolParti
+- STD
+- MAX
+
+Can be found at data/pddb2/esm2_150.*.parquet
+
+#### DNN-based Autoencoder Representations of Biological Context
+- Interpro Classes (data/pddb2/emb.interpro_autoencoded.parquet)
+- Taxallnomy (data/pddb2/emb.taxid_autoencoded.parquet)
+
+#### Classic Physiochemical Features
+- data/pddb2/emb.physic_features.parquet
+
+#### Per-task inputs:
+
+data/refs/best_extra_features.json:
+```json
+{
+    "MF": [
+        "interpro",
+        "taxid"
+    ],
+    "DEEPLOC": [],
+    "CC": [
+        "interpro",
+        "taxid",
+        "physic_core6_5bins"
+    ],
+    "BP": [
+        "interpro",
+        "taxid"
+    ]
+}
+```
+
+data/refs/best_poolings.json:
+```json
+{
+    "MF": [
+        "parti",
+        "std",
+        "max"
+    ],
+    "DEEPLOC": [
+        "parti",
+        "std",
+        "max"
+    ],
+    "CC": [
+        "parti"
+    ],
+    "BP": [
+        "parti"
+    ]
+}
+```
+
+### Output
+
+For each protein, the software should output scores (0-1.0) of different class types: Molecular Functions (MF), Biological Processes (BP), Cellular Components (CC) and DeepLoc (subcellular locations).
+
+Individual models predict only a few of these score collumns. The final output must aggregate all predicted classes, which then undergo a phase of Hierarchical Propagation to improve global results.
+
+The CWA and OWA validation/test parquets store labels as either Zeros, Ones or NaN (OWA only). But, during training, we use evidence-based soft labeling to improve performance: data/refs/soft_labeling_best_values.csv.
+
+### Modeling
+
+Multilabel training and inference with thousands of different classes has huge memory requirements. To be able to do this, Protein Prism creates swarms of small models, each one predicting a few dozen categories and trained using a optimized set of hyperparameters.
+
+#### Swarm Optimization
+- Classes are clustered according to ontology, information accretion (IA) and frequency;
+- During round 1 of optimization, a certain percentage X% of representative clusters are trained. A number of random hyperparameters are generated and attempted for then;
+- For each task, we select the top performing hyperparameter combinations. These are used to create new, task-specific, hyperparameter value ranges;
+- New ranges are used on Round 2, with X%*2 representatives, but half the number of parameter combinations;
+- Round 3: previously trained clusters (representatives) have all of their splits trained with the highest performing config. Untrained ones inherit the config from the closest represenative cluster;
+
+#### Model Backends
+
+- PyBoost: library for training multilabel Gradient Boosting Decision Trees using GPU (knowledgebase/py-boost);
+
 <!-- ai-memory:start -->
 ## Long-term memory (ai-memory)
 

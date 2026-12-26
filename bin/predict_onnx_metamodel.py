@@ -85,6 +85,8 @@ def _load_poolings_from_pddb2_dir(
     aux_files = {
         "interpro": ("emb.interpro_autoencoded.parquet", "emb"),
         "taxid": ("emb.taxid_autoencoded.parquet", "emb"),
+        "physic_core6_5bins": ("emb.physic_features.parquet", "physic_core6_5bins"),
+        "physic_core8_4bins": ("emb.physic_features.parquet", "physic_core8_4bins"),
     }
     lf = None
     for col in required_poolings:

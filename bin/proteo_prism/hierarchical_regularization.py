@@ -236,8 +236,12 @@ def _propagate_hybrid_damped_triple(
         ch = dag.children_by_idx[i]
         if ch:
             max_ch = np.max(y_max[:, ch], axis=1)
-            prop_v = neighbor_weight * max_ch + self_weight * y_max[:, i]
-            np.maximum(y_max[:, i], prop_v, out=y_max[:, i])
+            if observed_mask is not None and not observed_mask[i]:
+                # Unpredicted ancestor: receive full unattenuated upward max
+                np.maximum(y_max[:, i], max_ch, out=y_max[:, i])
+            else:
+                prop_v = neighbor_weight * max_ch + self_weight * y_max[:, i]
+                np.maximum(y_max[:, i], prop_v, out=y_max[:, i])
 
     y_min = np.array(y_pred, dtype=np.float32, copy=True)
     for i in dag.topdown_indices:
@@ -251,7 +255,10 @@ def _propagate_hybrid_damped_triple(
             prop_v = neighbor_weight * min_pa + self_weight * y_min[:, i]
             np.minimum(y_min[:, i], prop_v, out=y_min[:, i])
 
-    return ((y_pred + y_max + y_min) / 3.0).astype(np.float32, copy=False)
+    out = ((y_pred + y_max + y_min) / 3.0).astype(np.float32, copy=False)
+    if observed_mask is not None and not np.all(observed_mask):
+        out[:, ~observed_mask] = y_max[:, ~observed_mask]
+    return out
 
 
 def _propagate_weighted_inplace_07_03(
@@ -277,9 +284,15 @@ def _propagate_weighted_inplace_07_03(
         ch = dag.children_by_idx[i]
         if ch:
             max_ch = np.max(y_max[:, ch], axis=1)
-            y_max[:, i] = neighbor_weight * max_ch + self_weight * y_pred[:, i]
+            if observed_mask is not None and not observed_mask[i]:
+                y_max[:, i] = max_ch
+            else:
+                y_max[:, i] = neighbor_weight * max_ch + self_weight * y_pred[:, i]
 
-    return (0.5 * (y_min + y_max)).astype(np.float32, copy=False)
+    out = (0.5 * (y_min + y_max)).astype(np.float32, copy=False)
+    if observed_mask is not None and not np.all(observed_mask):
+        out[:, ~observed_mask] = y_max[:, ~observed_mask]
+    return out
 
 
 def _propagate_simultaneous_1step(
@@ -301,9 +314,15 @@ def _propagate_simultaneous_1step(
                 y_min[:, i] = neighbor_weight * np.min(y_pred[:, pa], axis=1) + self_weight * y_pred[:, i]
         ch = dag.children_by_idx[i]
         if ch:
-            y_max[:, i] = neighbor_weight * np.max(y_pred[:, ch], axis=1) + self_weight * y_pred[:, i]
+            if observed_mask is not None and not observed_mask[i]:
+                y_max[:, i] = np.max(y_pred[:, ch], axis=1)
+            else:
+                y_max[:, i] = neighbor_weight * np.max(y_pred[:, ch], axis=1) + self_weight * y_pred[:, i]
 
-    return (0.5 * (y_min + y_max)).astype(np.float32, copy=False)
+    out = (0.5 * (y_min + y_max)).astype(np.float32, copy=False)
+    if observed_mask is not None and not np.all(observed_mask):
+        out[:, ~observed_mask] = y_max[:, ~observed_mask]
+    return out
 
 
 def apply_hierarchical_method(
@@ -317,9 +336,9 @@ def apply_hierarchical_method(
     to `y_pred` (`(n_samples, n_terms)`).
 
     If `observed_mask` (`(n_terms,)` bool) is provided, `False` entries represent
-    unpredicted ancestor terms initialized to `0.0` that can receive upward propagation
-    from predicted descendants without acting as artificial `0.0` caps during top-down
-    `min_down` passes.
+    unpredicted ancestor terms initialized to `0.0` that receive full unattenuated
+    upward propagation from predicted descendants (without `/3` or `/2` dilution and
+    without acting as artificial `0.0` caps during top-down `min_down` passes).
     """
     y_in = np.asarray(y_pred, dtype=np.float32)
     obs = np.asarray(observed_mask, dtype=bool) if observed_mask is not None else None
@@ -334,11 +353,17 @@ def apply_hierarchical_method(
     if method == "cafa6_postproc_lr01":
         y_max = _propagate_max_up_pure(y_in, dag)
         y_min = _propagate_min_down_pure(y_in, dag, observed_mask=obs)
-        return (0.90 * y_in + 0.05 * y_max + 0.05 * y_min).astype(np.float32, copy=False)
+        out = (0.90 * y_in + 0.05 * y_max + 0.05 * y_min).astype(np.float32, copy=False)
+        if obs is not None and not np.all(obs):
+            out[:, ~obs] = y_max[:, ~obs]
+        return out
     if method == "pure_minmax_triple":
         y_max = _propagate_max_up_pure(y_in, dag)
         y_min = _propagate_min_down_pure(y_in, dag, observed_mask=obs)
-        return ((y_in + y_max + y_min) / 3.0).astype(np.float32, copy=False)
+        out = ((y_in + y_max + y_min) / 3.0).astype(np.float32, copy=False)
+        if obs is not None and not np.all(obs):
+            out[:, ~obs] = y_max[:, ~obs]
+        return out
     if method == "hybrid_damped_triple":
         return _propagate_hybrid_damped_triple(y_in, dag, neighbor_weight=0.7, observed_mask=obs)
     if method == "weighted_inplace_07_03":

@@ -370,10 +370,41 @@ class TestPhase2Optimization(unittest.TestCase):
             self.assertEqual(bp_rounds["1"]["n_items_completed"], len(r1_bp["trials"]))
             self.assertEqual(bp_rounds["2"]["n_items_completed"], len(r2_bp["trials"]))
             self.assertEqual(bp_rounds["3"]["n_models_done"], 1)
-            # OverallProgressTracker.save() auto-updates all three progress figures together
+            # OverallProgressTracker.save() auto-updates all four progress/quality figures together
             self.assertTrue((exp_dir / "figures" / "overall_progress.png").is_file())
             self.assertTrue((exp_dir / "figures" / "phase2_optimization_progression.png").is_file())
+            self.assertTrue((exp_dir / "figures" / "final_qualities.png").is_file())
             self.assertTrue((exp_dir / "figures" / "phase2_hyperparameter_spaces.png").is_file())
+
+            # Also verify stacked A3 + final_qualities.png when Round 3 clusters complete across tiers
+            for r3_item, ov_sc in zip(
+                [it for it in tracker_plan["BP"] if it["round"] == 3][:2],
+                (0.64, 0.83),
+            ):
+                cid_r3 = r3_item["cluster_id"]
+                atomic_write_json(
+                    exp_dir / "validation_metrics" / f"{cid_r3}_cluster_summary.json",
+                    {
+                        "cluster_id": cid_r3,
+                        "completed_at": "2026-12-20T12:00:00",
+                        "task_stats": {
+                            "n_targets": 26,
+                            "active_splits": [0, 1, 2, 3, 4],
+                            "cluster_metadata": {"ia_mean": 2.1, "freq_mean": 180.0},
+                            "validation_oof": {"Overall Score": ov_sc, "CWA Score": ov_sc - 0.05, "OWA Score": ov_sc + 0.05},
+                            "test_ensemble": {"Overall Score": ov_sc, "CWA Score": ov_sc - 0.04, "OWA Score": ov_sc + 0.04},
+                        },
+                    },
+                )
+            tracker.sync_from_disk(
+                runs_dir=exp_dir / "runs",
+                val_metrics_dir=exp_dir / "validation_metrics",
+                planned_tasks={"BP": tracker_plan["BP"]},
+                current_task="BP",
+                active_training_tasks={"BP"},
+            )
+            self.assertGreater((exp_dir / "figures" / "final_qualities.png").stat().st_size, 10_000)
+            self.assertGreater((exp_dir / "figures" / "phase2_optimization_progression.png").stat().st_size, 10_000)
 
     def test_phase1_and_phase2_auto_resume_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

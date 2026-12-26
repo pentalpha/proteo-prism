@@ -79,6 +79,14 @@ from proteo_prism.prepared_datasets import (
 
 GO_ONTOLOGY_TASKS: tuple[str, ...] = ("MF", "BP", "CC")
 DEFAULT_GLOBAL_THRESHOLDS: tuple[float, ...] = (0.0, 0.50, 0.70)
+DEFAULT_BENCHMARK_METHODS: tuple[str, ...] = (
+    "raw",
+    "max_up",
+    "cafa_fill",
+    "pure_minmax_triple",
+    "hybrid_damped_triple",
+    "simultaneous_1step",
+)
 
 # Read-only fork-shared registry populated right before spawning per-method metric workers
 _FORK_EVAL_JOBS: dict[str, tuple[np.ndarray, list[str], np.ndarray, np.ndarray, np.ndarray, int]] = {}
@@ -1346,7 +1354,7 @@ def run_hierarchical_benchmark_sequential(
         min_eval_positives=min_eval_positives,
         force_rebuild_unified=force_rebuild_unified,
     )
-    active_methods = list(methods or PURE_HIERARCHICAL_METHODS)
+    active_methods = list(methods or DEFAULT_BENCHMARK_METHODS)
     for m in active_methods:
         run_worker_method(dest_dir, m, active_methods)
         write_benchmark_tables_from_method_dir(
@@ -1382,7 +1390,7 @@ def parse_args() -> argparse.Namespace:
         "--methods",
         nargs="+",
         choices=list(PURE_HIERARCHICAL_METHODS),
-        default=list(PURE_HIERARCHICAL_METHODS),
+        default=list(DEFAULT_BENCHMARK_METHODS),
     )
     parser.add_argument(
         "--thresholds",

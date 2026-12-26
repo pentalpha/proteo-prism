@@ -126,6 +126,12 @@ class TestHierarchicalRegularization(unittest.TestCase):
         y_min = apply_hierarchical_method(y_in, "min_down", dag, observed_mask=obs)
         np.testing.assert_allclose(y_min[0], [0.0, 0.40, 0.80, 0.40], atol=1e-6)
 
+        # Blend methods (`pure_minmax_triple`, `hybrid_damped_triple`, `simultaneous_1step`) MUST give
+        # unpredicted ancestor 0 the FULL unattenuated upward max (0.90), NOT 0.90/3 or 0.90/2!
+        for m in ("pure_minmax_triple", "hybrid_damped_triple", "simultaneous_1step"):
+            y_b = apply_hierarchical_method(y_in, m, dag, observed_mask=obs)
+            self.assertAlmostEqual(float(y_b[0, 0]), 0.90, places=6)
+
     def test_single_column_oof_quality_is_finite_and_ranks_columns(self) -> None:
         rng = np.random.default_rng(123)
         n = 400

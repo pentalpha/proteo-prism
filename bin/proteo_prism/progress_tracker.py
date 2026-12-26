@@ -1155,18 +1155,29 @@ class OverallProgressTracker:
         if not (exp_dir / "optimization" / "trials").is_dir():
             return
         try:
-            from proteo_prism.phase2_optimization import (
-                plot_phase2_hyperparameter_spaces,
-                plot_phase2_optimization_timeline,
-            )
+            import importlib
+            import proteo_prism.phase2_optimization as _p2_opt_mod
+
+            try:
+                cur_mtime = Path(_p2_opt_mod.__file__).stat().st_mtime_ns
+                if getattr(_p2_opt_mod, "_LOADED_MTIME_NS", None) != cur_mtime:
+                    _p2_opt_mod = importlib.reload(_p2_opt_mod)
+                    setattr(_p2_opt_mod, "_LOADED_MTIME_NS", cur_mtime)
+            except Exception:
+                pass
 
             figs_dir = self.plot_path.parent
-            plot_phase2_optimization_timeline(
+            _p2_opt_mod.plot_phase2_optimization_timeline(
                 exp_dir=exp_dir,
                 planned_tasks=self.tasks_order,
                 out_path=figs_dir / "phase2_optimization_progression.png",
             )
-            plot_phase2_hyperparameter_spaces(
+            _p2_opt_mod.plot_final_qualities(
+                exp_dir=exp_dir,
+                planned_tasks=self.tasks_order,
+                out_path=figs_dir / "final_qualities.png",
+            )
+            _p2_opt_mod.plot_phase2_hyperparameter_spaces(
                 exp_dir=exp_dir,
                 planned_tasks=self.tasks_order,
                 out_path=figs_dir / "phase2_hyperparameter_spaces.png",

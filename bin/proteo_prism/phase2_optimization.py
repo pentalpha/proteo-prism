@@ -1065,36 +1065,221 @@ def _decollide_y_positions(y_targets: list[float], min_gap: float) -> list[float
     return out
 
 
-def plot_phase2_optimization_timeline(
+def _extract_metrics_pct_dict(m_dict: dict[str, Any] | None, mode: str) -> dict[str, Any] | None:
+    if not isinstance(m_dict, dict):
+        return None
+    ov = m_dict.get("Overall Score")
+    if ov is None or (isinstance(ov, float) and math.isnan(ov)):
+        return None
+    cw = m_dict.get("CWA Score")
+    ow = m_dict.get("OWA Score")
+    return {
+        "overall_pct": 100.0 * float(ov),
+        "cwa_pct": (100.0 * float(cw)) if (cw is not None and not (isinstance(cw, float) and math.isnan(cw))) else None,
+        "owa_pct": (100.0 * float(ow)) if (ow is not None and not (isinstance(ow, float) and math.isnan(ow))) else None,
+        "mode": mode,
+    }
+
+
+def compute_or_load_r3_test_normalized_cluster_metrics(
+    exp_dir: Path,
+    exp_cfg: dict[str, Any],
+    planned_tasks: list[str],
+    r3_planned_by_task: dict[str, list[str]],
+    fallback_by_cid: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    Compute (or load from `<exp_dir>/figures/.r3_test_maxup_cache.json`) per-cluster
+    Round 3 test metrics using cross-cluster `max_up` hierarchical propagation across all
+    currently completed Round 3 clusters of each GO ontology (`MF`, `BP`, `CC`).
+
+    - Recomputes an ontology ONLY when its set of completed Round 3 clusters changes
+      (hit rate >99% during split-by-split `OverallProgressTracker.save()` updates).
+    - Uses `DEEPLOC` raw test metrics directly (flat categories, no GO DAG).
+    - Gracefully falls back to `fallback_by_cid` (e.g. `test_ensemble` or `oof_validation`)
+      when parquets/OBO are absent (such as synthetic unit tests).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import polars as pl
+    from proteo_prism.hierarchical_regularization import (
+        apply_hierarchical_method,
+        build_ontology_dag_index,
+    )
+    from proteo_prism.optimization_utils import evaluate_predictions_filtered
+    from proteo_prism.prepared_datasets import load_semi_ready_go_targets
+
+    exp_dir = Path(exp_dir)
+    fallback = dict(fallback_by_cid or {})
+    result_by_cid: dict[str, dict[str, Any]] = dict(fallback)
+
+    cand_roots: list[Path] = [Path(__file__).resolve().parents[2]]
+    if len(exp_dir.parents) >= 3:
+        cand_roots.insert(0, exp_dir.parents[2])
+    obo_path: Path | None = None
+    prep_root: Path | None = None
+    for r_cand in cand_roots:
+        if obo_path is None and (r_cand / "data" / "go-basic.obo").is_file():
+            obo_path = r_cand / "data" / "go-basic.obo"
+        if prep_root is None and (r_cand / "outputs" / "prepared_targets").is_dir():
+            prep_root = r_cand / "outputs" / "prepared_targets"
+
+    split_name = str(exp_cfg.get("split_name") or "")
+    clustering_name = str(exp_cfg.get("clustering_name") or "")
+    min_eval_pos = int(exp_cfg.get("min_eval_positives", 5) or 5)
+    if obo_path is None or prep_root is None or not split_name or not clustering_name:
+        return result_by_cid
+
+    go_targets_base = prep_root / split_name / clustering_name
+    if not go_targets_base.is_dir():
+        return result_by_cid
+
+    preds_dir = exp_dir / "predictions"
+    val_dir = exp_dir / "validation_metrics"
+    figs_dir = exp_dir / "figures"
+    figs_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = figs_dir / ".r3_test_maxup_cache.json"
+
+    cached_by_task: dict[str, Any] = {}
+    if cache_path.is_file():
+        try:
+            raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            if raw_cache.get("method") == "max_up":
+                cached_by_task = dict(raw_cache.get("by_task") or {})
+        except Exception:
+            cached_by_task = {}
+
+    cache_dirty = False
+    for t_u in planned_tasks:
+        if t_u not in ("MF", "BP", "CC"):
+            continue
+        ready_cids = sorted(
+            cid
+            for cid in r3_planned_by_task.get(t_u, [])
+            if (val_dir / f"{cid}_cluster_summary.json").is_file()
+            and (preds_dir / f"{cid}_test_preds.parquet").is_file()
+            and (go_targets_base / cid / "meta.json").is_file()
+            and (go_targets_base / cid / "test_targets.parquet").is_file()
+        )
+        if not ready_cids:
+            continue
+
+        t_cached = cached_by_task.get(t_u) or {}
+        if t_cached.get("completed_cids") == ready_cids and isinstance(t_cached.get("metrics_by_cid"), dict):
+            for cid, m_entry in t_cached["metrics_by_cid"].items():
+                if isinstance(m_entry, dict) and m_entry.get("overall_pct") is not None:
+                    result_by_cid[cid] = m_entry
+            continue
+
+        try:
+            test_ids_ref: list[str] | None = None
+            pred_blocks: list[np.ndarray] = []
+            all_terms: list[str] = []
+            cluster_slices: list[tuple[str, int, int, list[str], np.ndarray]] = []
+            col_cursor = 0
+
+            for cid in ready_cids:
+                t_dir = go_targets_base / cid
+                meta = json.loads((t_dir / "meta.json").read_text(encoding="utf-8"))
+                terms_c = [str(x) for x in meta["terms"]]
+                weights_c = np.array(meta["weights"], dtype=np.float64)
+                df_te = pl.read_parquet(preds_dir / f"{cid}_test_preds.parquet", columns=["id", "ensemble_mean"])
+                te_ids = df_te["id"].to_list()
+                if test_ids_ref is None:
+                    test_ids_ref = te_ids
+                elif te_ids != test_ids_ref:
+                    raise ValueError(f"Test ID order mismatch in {cid}_test_preds.parquet")
+                s_col = df_te["ensemble_mean"]
+                if isinstance(s_col.dtype, pl.Array):
+                    y_c = np.ascontiguousarray(s_col.to_numpy(), dtype=np.float32)
+                else:
+                    y_c = np.ascontiguousarray(np.stack(s_col.to_list()), dtype=np.float32)
+                pred_blocks.append(y_c)
+                all_terms.extend(terms_c)
+                cluster_slices.append((cid, col_cursor, col_cursor + len(terms_c), terms_c, weights_c))
+                col_cursor += len(terms_c)
+
+            assert test_ids_ref is not None
+            y_concat = np.ascontiguousarray(np.concatenate(pred_blocks, axis=1), dtype=np.float32)
+            dag = build_ontology_dag_index(obo_path, t_u, all_terms)
+            y_maxup = apply_hierarchical_method(y_concat, "max_up", dag)
+
+            def _eval_one_cluster(item: tuple[str, int, int, list[str], np.ndarray]) -> tuple[str, dict[str, Any] | None]:
+                cid_i, c0, c1, terms_i, weights_i = item
+                _, y_cwa_i, y_owa_i, _ = load_semi_ready_go_targets(
+                    go_targets_base / cid_i / "test_targets.parquet",
+                    expected_ids=test_ids_ref,
+                )
+                m_res = evaluate_predictions_filtered(
+                    y_pred=y_maxup[:, c0:c1],
+                    labels=terms_i,
+                    y_eval_cafa=y_cwa_i,
+                    y_eval_owa=y_owa_i,
+                    weights=weights_i,
+                    is_deeploc=False,
+                    min_positives=min_eval_pos,
+                    normalize_go=False,
+                )
+                return cid_i, _extract_metrics_pct_dict(m_res, mode="max_up")
+
+            fresh_map: dict[str, dict[str, Any]] = {}
+            n_thr = min(6, len(cluster_slices))
+            if n_thr > 1:
+                with ThreadPoolExecutor(max_workers=n_thr) as pool:
+                    for cid_i, parsed_m in pool.map(_eval_one_cluster, cluster_slices):
+                        if parsed_m is not None:
+                            fresh_map[cid_i] = parsed_m
+                            result_by_cid[cid_i] = parsed_m
+            else:
+                for sl in cluster_slices:
+                    cid_i, parsed_m = _eval_one_cluster(sl)
+                    if parsed_m is not None:
+                        fresh_map[cid_i] = parsed_m
+                        result_by_cid[cid_i] = parsed_m
+
+            cached_by_task[t_u] = {
+                "completed_cids": ready_cids,
+                "metrics_by_cid": fresh_map,
+            }
+            cache_dirty = True
+        except Exception:
+            continue
+
+    if cache_dirty:
+        try:
+            atomic_write_json(
+                cache_path,
+                {
+                    "method": "max_up",
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                    "by_task": cached_by_task,
+                },
+            )
+        except Exception:
+            pass
+
+    return result_by_cid
+
+
+def _collect_phase2_r3_cluster_records(
     exp_dir: Path,
     planned_tasks: list[str] | None = None,
-    n_random_configs: int | None = None,
-    out_path: Path | None = None,
-) -> Path | None:
+) -> tuple[
+    dict[str, Any],
+    list[str],
+    dict[str, set[str]],
+    dict[str, list[str]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+]:
     """
-    Render a wider 2-row optimization & Round 3 progress figure
-    (`figures/phase2_optimization_progression.png`):
-
-      - Top row (3 panels side-by-side):
-          * A1 (Round 1): Cumulative maximum OOF Validation `Overall Score (%)` vs.
-            Round 1 configurations evaluated (`1..N_R1`), one line per Round 1 cluster
-            colored by task.
-          * A2 (Round 2): Separate panel with parameter count restarting at `1`, showing
-            cumulative maximum OOF Validation `Overall Score (%)` across Round 2 trials
-            (with Round-1-only clusters held as low-alpha horizontal dotted lines).
-          * A3 (Round 3): `Freq x IA` scatter landscape of all planned Round 3 clusters
-            (`X = Mean Frequency` on log scale, `Y = Mean IA`), colored by 5-split OOF
-            `Overall Score (%)` for trained clusters and neutral gray for untrained clusters.
-      - Bottom row (spanning full width):
-          * B: Wall-clock timeline (`X = date/time`) showing the live mean OOF Validation
-            `Overall Score (%)` of each task across all evaluated clusters up to time `X`
-            (including Round 1, Round 2, and Round 3 completions).
+    Shared loader for `plot_phase2_optimization_timeline` and `plot_final_qualities`:
+    gathers Round 1/2/3 trial records, planned Round 3 clusters, `(freq_mean, ia_mean, n_terms)`
+    cluster coordinates, and cached `max_up` test-normalized per-cluster metrics.
     """
-    from datetime import timedelta
-    import matplotlib.cm as cm
-    from matplotlib.colors import LinearSegmentedColormap, Normalize
-    import matplotlib.dates as mdates
-    from matplotlib.lines import Line2D
     from proteo_prism.reporting import _resolve_deeploc_freq_and_ia
 
     exp_dir = Path(exp_dir)
@@ -1108,32 +1293,7 @@ def plot_phase2_optimization_timeline(
 
     if planned_tasks is None:
         planned_tasks = [str(t).upper() for t in exp_cfg.get("planned_tasks", ["MF", "BP", "CC", "DEEPLOC"])]
-    if n_random_configs is None and exp_cfg.get("n_random_configs") is not None:
-        n_random_configs = int(exp_cfg["n_random_configs"])
 
-    dest_path = out_path or (exp_dir / "figures" / "phase2_optimization_progression.png")
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-
-    task_palette = {
-        "MF": "#1f77b4",
-        "BP": "#2a9d8f",
-        "CC": "#e76f51",
-        "DEEPLOC": "#7c3aed",
-    }
-    task_markers = {
-        "MF": "o",
-        "BP": "s",
-        "CC": "^",
-        "DEEPLOC": "D",
-    }
-    task_display = {
-        "MF": "MF",
-        "BP": "BP",
-        "CC": "CC",
-        "DEEPLOC": "DeepLoc",
-    }
-
-    # Resolve which clusters are scheduled for Round 2 and Round 3
     round_sels_cfg: dict[str, Any] = exp_cfg.get("round_selections_by_task") or {}
     planned_items_cfg: dict[str, Any] = exp_cfg.get("planned_clusters_by_task") or {}
     r2_selected_by_task: dict[str, set[str]] = {}
@@ -1170,22 +1330,20 @@ def plot_phase2_optimization_timeline(
                     pass
         r3_planned_by_task[t_upper] = list(dict.fromkeys(r3_ids))
 
-    # Load completed trials across Rounds 1, 2, and 3
     r1_trials_by_task: dict[str, list[dict[str, Any]]] = {}
     r2_trials_by_task: dict[str, list[dict[str, Any]]] = {}
-    r3_score_by_cid: dict[str, float] = {}
     timeline_trials_by_task: dict[str, list[dict[str, Any]]] = {}
     test_timeline_by_task: dict[str, list[dict[str, Any]]] = {}
     trial_meta_fallback: dict[str, dict[str, Any]] = {}
+    fallback_test_by_cid: dict[str, dict[str, Any]] = {}
+    r3_dt_by_cid: dict[str, tuple[str, datetime | None]] = {}
 
     for t_upper in planned_tasks:
         recs = load_completed_task_trials(exp_dir, t_upper, rounds_filter={1, 2, 3})
         r1_list: list[dict[str, Any]] = []
         r2_list: list[dict[str, Any]] = []
         t_all_list: list[dict[str, Any]] = []
-        t_test_list: list[dict[str, Any]] = []
         seen_r3_cids: set[str] = set()
-        seen_r3_test_cids: set[str] = set()
 
         for r in recs:
             cid = str(r.get("cluster_id") or "")
@@ -1204,16 +1362,15 @@ def plot_phase2_optimization_timeline(
             rnd = int(r.get("round", 1))
 
             if rnd == 3 and cid:
-                test_ov = (r.get("test_ensemble_raw") or r.get("test_ensemble") or {}).get("Overall Score")
-                if test_ov is not None and not (isinstance(test_ov, float) and math.isnan(test_ov)):
-                    t_test_list.append(
-                        {
-                            "cluster_id": cid,
-                            "_score_pct": 100.0 * float(test_ov),
-                            "_dt": dt,
-                        }
-                    )
-                    seen_r3_test_cids.add(cid)
+                m_fb = (
+                    _extract_metrics_pct_dict(r.get("test_ensemble_max_up"), "max_up")
+                    or _extract_metrics_pct_dict(r.get("test_ensemble"), "raw")
+                    or _extract_metrics_pct_dict(r.get("test_ensemble_raw"), "raw")
+                    or _extract_metrics_pct_dict(r.get("oof_validation"), "oof_fallback")
+                )
+                if m_fb is not None:
+                    fallback_test_by_cid[cid] = m_fb
+                    r3_dt_by_cid[cid] = (t_upper, dt)
 
             ov = (r.get("oof_validation") or {}).get("Overall Score")
             if ov is None or (isinstance(ov, float) and math.isnan(ov)):
@@ -1226,11 +1383,9 @@ def plot_phase2_optimization_timeline(
                 r2_list.append(item)
                 r2_selected_by_task.setdefault(t_upper, set()).add(cid)
             elif rnd == 3 and cid:
-                r3_score_by_cid[cid] = sc_pct
                 seen_r3_cids.add(cid)
             t_all_list.append(item)
 
-        # Also check validation_metrics/<cid>_cluster_summary.json for any completed Round 3 cluster
         for cid in r3_planned_by_task.get(t_upper, []):
             csum_p = exp_dir / "validation_metrics" / f"{cid}_cluster_summary.json"
             if not csum_p.is_file():
@@ -1249,10 +1404,10 @@ def plot_phase2_optimization_timeline(
                     dt_cs = datetime.fromisoformat(str(csum.get("completed_at") or ""))
                 except Exception:
                     dt_cs = None
-                val_oof = (t_stats.get("validation_oof") or t_stats.get("oof_validation_combined") or {}).get("Overall Score")
+                val_oof_d = t_stats.get("validation_oof") or t_stats.get("oof_validation_combined") or {}
+                val_oof = val_oof_d.get("Overall Score")
                 if val_oof is not None and not (isinstance(val_oof, float) and math.isnan(val_oof)):
                     sc_pct = 100.0 * float(val_oof)
-                    r3_score_by_cid[cid] = sc_pct
                     if cid not in seen_r3_cids:
                         t_all_list.append(
                             {
@@ -1265,17 +1420,17 @@ def plot_phase2_optimization_timeline(
                             }
                         )
                         seen_r3_cids.add(cid)
-                if cid not in seen_r3_test_cids:
-                    test_ov = (t_stats.get("test_ensemble_raw") or t_stats.get("test_ensemble") or {}).get("Overall Score")
-                    if test_ov is not None and not (isinstance(test_ov, float) and math.isnan(test_ov)):
-                        t_test_list.append(
-                            {
-                                "cluster_id": cid,
-                                "_score_pct": 100.0 * float(test_ov),
-                                "_dt": dt_cs,
-                            }
-                        )
-                        seen_r3_test_cids.add(cid)
+
+                m_fb = (
+                    _extract_metrics_pct_dict(t_stats.get("test_ensemble_max_up"), "max_up")
+                    or _extract_metrics_pct_dict(t_stats.get("test_ensemble"), "raw")
+                    or _extract_metrics_pct_dict(t_stats.get("test_ensemble_raw"), "raw")
+                    or _extract_metrics_pct_dict(val_oof_d, "oof_fallback")
+                )
+                if m_fb is not None:
+                    fallback_test_by_cid[cid] = m_fb
+                    if cid not in r3_dt_by_cid or r3_dt_by_cid[cid][1] is None:
+                        r3_dt_by_cid[cid] = (t_upper, dt_cs)
             except Exception:
                 continue
 
@@ -1285,13 +1440,7 @@ def plot_phase2_optimization_timeline(
             r2_trials_by_task[t_upper] = r2_list
         if t_all_list:
             timeline_trials_by_task[t_upper] = t_all_list
-        if t_test_list:
-            test_timeline_by_task[t_upper] = t_test_list
 
-    if not timeline_trials_by_task:
-        return None
-
-    # Load GO cluster `(freq_mean, ia_mean, n_terms)` map from `clusters.json` for Panel A3
     cluster_coords: dict[str, dict[str, Any]] = dict(trial_meta_fallback)
     cand_cjson_paths: list[Path] = []
     if exp_cfg.get("clustering_dir"):
@@ -1331,7 +1480,6 @@ def plot_phase2_optimization_timeline(
         if not r3_planned_by_task.get("DEEPLOC"):
             r3_planned_by_task["DEEPLOC"] = ["deeploc_all"]
 
-    # Fallback for unit tests where neither `experiment_config.json` nor `clusters.json` lists R3 clusters
     for t_upper in planned_tasks:
         if not r3_planned_by_task.get(t_upper):
             seen_c = [
@@ -1341,10 +1489,109 @@ def plot_phase2_optimization_timeline(
             ]
             r3_planned_by_task[t_upper] = list(dict.fromkeys(seen_c))
 
-    # Wider 3-row figure:
-    #   Row 0 = Round 1 | Round 2 | spacer | Round 3 (Freq x IA) + colorbar
-    #   Row 1 = Panel B (Task Mean OOF Quality over Wall-Clock Time)
-    #   Row 2 = Panel C (Task Mean Raw Test Quality over Wall-Clock Time)
+    r3_test_metrics_by_cid = compute_or_load_r3_test_normalized_cluster_metrics(
+        exp_dir=exp_dir,
+        exp_cfg=exp_cfg,
+        planned_tasks=planned_tasks,
+        r3_planned_by_task=r3_planned_by_task,
+        fallback_by_cid=fallback_test_by_cid,
+    )
+
+    for cid, (t_u, dt_c) in r3_dt_by_cid.items():
+        m_info = r3_test_metrics_by_cid.get(cid)
+        if m_info is not None and m_info.get("mode") in ("max_up", "raw"):
+            test_timeline_by_task.setdefault(t_u, []).append(
+                {
+                    "cluster_id": cid,
+                    "_score_pct": float(m_info["overall_pct"]),
+                    "_dt": dt_c,
+                }
+            )
+
+    return (
+        exp_cfg,
+        planned_tasks,
+        r2_selected_by_task,
+        r3_planned_by_task,
+        cluster_coords,
+        r3_test_metrics_by_cid,
+        r1_trials_by_task,
+        r2_trials_by_task,
+        timeline_trials_by_task,
+        test_timeline_by_task,
+    )
+
+
+def plot_phase2_optimization_timeline(
+    exp_dir: Path,
+    planned_tasks: list[str] | None = None,
+    n_random_configs: int | None = None,
+    out_path: Path | None = None,
+) -> Path | None:
+    """
+    Render a 3-row optimization & Round 3 progress figure
+    (`figures/phase2_optimization_progression.png`):
+
+      - Top row (3 panels side-by-side):
+          * A1 (Round 1): Cumulative maximum OOF Validation `Overall Score (%)` vs.
+            Round 1 configurations evaluated (`1..N_R1`), one line per Round 1 cluster
+            colored by task.
+          * A2 (Round 2): Separate panel with parameter count restarting at `1`, showing
+            cumulative maximum OOF Validation `Overall Score (%)` across Round 2 trials
+            (with Round-1-only clusters held as low-alpha horizontal dotted lines).
+          * A3 (Round 3 Quality Tiers): 100% stacked bar chart (one bar per task) grouping
+            planned Round 3 clusters into 5 tiers by `max_up` test-normalized `Overall Score (%)`:
+            Gray (`Untrained`), Navy (`< 40%`), Purple (`40–70%`), Orange (`70–80%`), Yellow (`>= 80%`).
+      - Middle row (B): Wall-clock timeline of Task Mean Best OOF Validation `Overall Score (%)`.
+      - Bottom row (C): Wall-clock timeline of Task Mean `max_up` Test-Normalized `Overall Score (%)`.
+    """
+    from datetime import timedelta
+    import matplotlib.dates as mdates
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    exp_dir = Path(exp_dir)
+    (
+        exp_cfg,
+        planned_tasks,
+        r2_selected_by_task,
+        r3_planned_by_task,
+        _cluster_coords,
+        r3_test_metrics_by_cid,
+        r1_trials_by_task,
+        r2_trials_by_task,
+        timeline_trials_by_task,
+        test_timeline_by_task,
+    ) = _collect_phase2_r3_cluster_records(exp_dir, planned_tasks)
+
+    if n_random_configs is None and exp_cfg.get("n_random_configs") is not None:
+        n_random_configs = int(exp_cfg["n_random_configs"])
+
+    dest_path = out_path or (exp_dir / "figures" / "phase2_optimization_progression.png")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    task_palette = {
+        "MF": "#1f77b4",
+        "BP": "#2a9d8f",
+        "CC": "#e76f51",
+        "DEEPLOC": "#7c3aed",
+    }
+    task_markers = {
+        "MF": "o",
+        "BP": "s",
+        "CC": "^",
+        "DEEPLOC": "D",
+    }
+    task_display = {
+        "MF": "MF",
+        "BP": "BP",
+        "CC": "CC",
+        "DEEPLOC": "DeepLoc",
+    }
+
+    if not timeline_trials_by_task:
+        return None
+
     fig = Figure(figsize=(19.2, 13.4), dpi=175, facecolor="#fbfaf8")
     FigureCanvasAgg(fig)
     gs = fig.add_gridspec(
@@ -1359,14 +1606,13 @@ def plot_phase2_optimization_timeline(
     )
     gs_top = gs[0].subgridspec(
         1,
-        5,
-        width_ratios=[1.0, 0.96, 0.08, 1.02, 0.036],
+        4,
+        width_ratios=[1.0, 0.96, 0.09, 1.00],
         wspace=0.09,
     )
     ax_r1 = fig.add_subplot(gs_top[0, 0])
     ax_r2 = fig.add_subplot(gs_top[0, 1], sharey=ax_r1)
     ax_r3 = fig.add_subplot(gs_top[0, 3])
-    cax_r3 = fig.add_subplot(gs_top[0, 4])
     ax_b = fig.add_subplot(gs[1])
     ax_c = fig.add_subplot(gs[2], sharex=ax_b)
 
@@ -1560,104 +1806,144 @@ def plot_phase2_optimization_timeline(
         ax_r1.set_ylim(max(0.0, ya_min - pad_a), min(100.5, ya_max + pad_a))
 
     # ==========================================================================
-    # PANEL A3: Round 3 Full 5-Split Landscape (X = Freq, Y = IA, Color = Score,
-    #           Gray = Untrained Clusters)
+    # PANEL A3: Round 3 Stacked Quality Tiers Bar Chart (1 bar per task)
+    #   Thresholds: 30 | 50 | 60 | 70 | 80% (test-normalized max_up Overall Score)
+    #   - Midnight Navy : < 30%
+    #   - Navy Blue     : 30–50%
+    #   - Purple        : 50–60%
+    #   - Magenta-Rose  : 60–70%
+    #   - Orange        : 70–80%
+    #   - Yellow        : >= 80%
+    #   - Gray          : Untrained clusters
     # ==========================================================================
-    r3_points: list[dict[str, Any]] = []
-    for t_u in planned_tasks:
-        for cid in r3_planned_by_task.get(t_u, []):
-            coords = cluster_coords.get(cid)
-            if not coords or coords.get("freq_mean") is None or coords.get("ia_mean") is None:
-                continue
-            r3_points.append(
-                {
-                    "task": t_u,
-                    "cluster_id": cid,
-                    "freq": float(coords["freq_mean"]),
-                    "ia": float(coords["ia_mean"]),
-                    "n_terms": int(coords.get("n_terms") or 30),
-                    "score_pct": r3_score_by_cid.get(cid),
-                }
-            )
+    tier_defs = [
+        ("lt30", "< 30%", "#0f172a", "#ffffff"),
+        ("lt50", "30–50%", "#1e40af", "#ffffff"),
+        ("lt60", "50–60%", "#6d28d9", "#ffffff"),
+        ("lt70", "60–70%", "#db2777", "#ffffff"),
+        ("lt80", "70–80%", "#ea580c", "#ffffff"),
+        ("ge80", "≥ 80%", "#facc15", "#1e293b"),
+        ("untrained", "Untrained", "#cbd5e1", "#475569"),
+    ]
 
-    r3_trained = [p for p in r3_points if p["score_pct"] is not None]
-    r3_untrained = [p for p in r3_points if p["score_pct"] is None]
-    n_r3_total = sum(len(r3_planned_by_task.get(t, [])) for t in planned_tasks) or len(r3_points)
+    bar_tasks = [t for t in planned_tasks if r3_planned_by_task.get(t)]
+    n_r3_total = sum(len(r3_planned_by_task.get(t, [])) for t in planned_tasks)
     n_r3_done = sum(
         1
         for t in planned_tasks
         for cid in r3_planned_by_task.get(t, [])
-        if cid in r3_score_by_cid
+        if cid in r3_test_metrics_by_cid
     )
 
-    base_cmap_r3 = matplotlib.colormaps["plasma"]
-    r3_cmap = LinearSegmentedColormap.from_list(
-        "plasma_r3", base_cmap_r3(np.linspace(0.04, 0.90, 256))
-    )
-    if r3_trained:
-        tr_scores = [float(p["score_pct"]) for p in r3_trained]
-        r3_vmin, r3_vmax = min(tr_scores), max(tr_scores)
-    elif all_top_scores:
-        r3_vmin, r3_vmax = min(all_top_scores), max(all_top_scores)
-    else:
-        r3_vmin, r3_vmax = 40.0, 90.0
-    if r3_vmax - r3_vmin < 2.0:
-        r3_vmin = max(0.0, r3_vmin - 2.0)
-        r3_vmax = min(100.0, r3_vmax + 2.0)
-    r3_norm = Normalize(vmin=r3_vmin, vmax=r3_vmax)
+    if bar_tasks:
+        x_pos = np.arange(len(bar_tasks), dtype=np.float64)
+        bar_w = 0.56
+        counts_by_tier: dict[str, list[int]] = {k: [] for k, _, _, _ in tier_defs}
+        totals_per_task: list[int] = []
+        dones_per_task: list[int] = []
 
-    def _r3_size(n_terms: int, trained: bool) -> float:
-        frac = max(0.0, min(1.0, (float(n_terms) - 15.0) / 33.0))
-        base_s = 42.0 + frac * 68.0
-        return base_s if trained else 0.72 * base_s
+        for t_u in bar_tasks:
+            cids_t = r3_planned_by_task.get(t_u, [])
+            c_untr = c_lt30 = c_lt50 = c_lt60 = c_lt70 = c_lt80 = c_ge80 = 0
+            for cid in cids_t:
+                m_info = r3_test_metrics_by_cid.get(cid)
+                if m_info is None or m_info.get("overall_pct") is None:
+                    c_untr += 1
+                else:
+                    sc = float(m_info["overall_pct"])
+                    if sc < 30.0:
+                        c_lt30 += 1
+                    elif sc < 50.0:
+                        c_lt50 += 1
+                    elif sc < 60.0:
+                        c_lt60 += 1
+                    elif sc < 70.0:
+                        c_lt70 += 1
+                    elif sc < 80.0:
+                        c_lt80 += 1
+                    else:
+                        c_ge80 += 1
+            counts_by_tier["lt30"].append(c_lt30)
+            counts_by_tier["lt50"].append(c_lt50)
+            counts_by_tier["lt60"].append(c_lt60)
+            counts_by_tier["lt70"].append(c_lt70)
+            counts_by_tier["lt80"].append(c_lt80)
+            counts_by_tier["ge80"].append(c_ge80)
+            counts_by_tier["untrained"].append(c_untr)
+            totals_per_task.append(max(1, len(cids_t)))
+            dones_per_task.append(len(cids_t) - c_untr)
 
-    if r3_points:
-        ax_r3.set_facecolor("#f4f6f9")
-        ax_r3.grid(True, which="major", linestyle="-", linewidth=0.7, color="white", alpha=0.95, zorder=1)
-        # Untrained clusters in neutral gray
-        for t_u in planned_tasks:
-            sub_u = [p for p in r3_untrained if p["task"] == t_u]
-            if not sub_u:
-                continue
-            ax_r3.scatter(
-                [p["freq"] for p in sub_u],
-                [p["ia"] for p in sub_u],
-                s=[_r3_size(p["n_terms"], trained=False) for p in sub_u],
-                color="#94a3b8",
-                alpha=0.45,
-                marker=task_markers.get(t_u, "o"),
-                edgecolors="none",
-                zorder=2,
+        totals_arr = np.array(totals_per_task, dtype=np.float64)
+        bottoms = np.zeros(len(bar_tasks), dtype=np.float64)
+
+        for t_key, t_lbl, fill_col, txt_col in tier_defs:
+            cnts = np.array(counts_by_tier[t_key], dtype=np.float64)
+            pcts = 100.0 * cnts / totals_arr
+            ax_r3.bar(
+                x_pos,
+                pcts,
+                width=bar_w,
+                bottom=bottoms,
+                color=fill_col,
+                edgecolor="#ffffff",
+                linewidth=0.8,
+                label=t_lbl,
+                zorder=3,
             )
+            for idx_b, (cnt_val, pct_val, bot_val) in enumerate(zip(counts_by_tier[t_key], pcts, bottoms)):
+                if cnt_val > 0 and pct_val >= 5.2:
+                    ax_r3.text(
+                        x_pos[idx_b],
+                        bot_val + 0.5 * pct_val,
+                        f"{cnt_val}",
+                        ha="center",
+                        va="center",
+                        fontsize=8.3,
+                        fontweight="bold",
+                        color=txt_col,
+                        zorder=4,
+                    )
+            bottoms += pcts
 
-        # Trained Round 3 clusters colored by Overall Score (%)
-        for t_u in planned_tasks:
-            sub_tr = sorted(
-                [p for p in r3_trained if p["task"] == t_u],
-                key=lambda x: float(x["score_pct"]),
-            )
-            if not sub_tr:
-                continue
-            ax_r3.scatter(
-                [p["freq"] for p in sub_tr],
-                [p["ia"] for p in sub_tr],
-                c=[float(p["score_pct"]) for p in sub_tr],
-                s=[_r3_size(p["n_terms"], trained=True) for p in sub_tr],
-                cmap=r3_cmap,
-                norm=r3_norm,
-                marker=task_markers.get(t_u, "o"),
-                alpha=0.93,
-                edgecolors="none",
-                zorder=5 if t_u == "DEEPLOC" else 4,
-            )
+        ax_r3.set_xticks(x_pos)
+        ax_r3.set_xticklabels(
+            [
+                f"{task_display.get(t_u, t_u)}\n({d_n}/{len(r3_planned_by_task.get(t_u, []))})"
+                for t_u, d_n in zip(bar_tasks, dones_per_task)
+            ],
+            fontsize=9.4,
+            fontweight="bold",
+            color="#1f2937",
+        )
+        ax_r3.set_xlim(-0.55, len(bar_tasks) - 0.45)
+        ax_r3.set_ylim(0.0, 121.0)
+        ax_r3.set_yticks([0, 20, 40, 60, 80, 100])
+        ax_r3.grid(False, axis="x")
 
-        ax_r3.set_xscale("log")
-        ax_r3.grid(True, which="minor", axis="x", linestyle=":", linewidth=0.45, color="#e2e8f0", zorder=1)
+        tier_patches = [
+            Patch(facecolor=fill_c, edgecolor="#94a3b8", linewidth=0.5, label=lbl)
+            for _, lbl, fill_c, _ in tier_defs
+        ]
+        ax_r3.legend(
+            handles=tier_patches,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 1.005),
+            ncol=4,
+            fontsize=7.3,
+            frameon=True,
+            facecolor="#ffffff",
+            edgecolor="#e5e7eb",
+            framealpha=0.96,
+            handlelength=1.1,
+            handletextpad=0.35,
+            columnspacing=0.75,
+            labelspacing=0.30,
+        )
     else:
         ax_r3.text(
             0.5,
             0.5,
-            "No Round 3 cluster coordinates available",
+            "No Round 3 clusters planned",
             transform=ax_r3.transAxes,
             ha="center",
             va="center",
@@ -1667,24 +1953,16 @@ def plot_phase2_optimization_timeline(
         )
 
     ax_r3.set_title(
-        f"A3: Round 3 — Full 5-Split ({n_r3_done}/{n_r3_total} trained)",
+        f"A3: Round 3 Quality Tiers — Test max_up ({n_r3_done}/{n_r3_total} trained)",
         fontsize=11.4,
         fontweight="bold",
         color="#111827",
         pad=10,
     )
-    ax_r3.set_xlabel("Cluster Mean Frequency (log scale)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=6)
-    ax_r3.set_ylabel("Mean Information Accretion (IA)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
+    ax_r3.set_xlabel("Task (Trained / Planned Clusters)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=6)
+    ax_r3.set_ylabel("Cluster Share (%)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
 
-    sm_r3 = cm.ScalarMappable(norm=r3_norm, cmap=r3_cmap)
-    sm_r3.set_array([])
-    cbar_r3 = fig.colorbar(sm_r3, cax=cax_r3, orientation="vertical")
-    cbar_r3.outline.set_linewidth(0.75)
-    cbar_r3.outline.set_edgecolor("#475569")
-    cbar_r3.ax.tick_params(labelsize=8.2, colors="#334155", length=2.5, pad=2)
-    cbar_r3.set_label("R3 OOF Overall (%)", fontsize=9.2, fontweight="bold", color="#374151", labelpad=4)
-
-    # Shared top legend: Task colors/shapes + line-style cue + untrained gray marker
+    # Shared top legend: Task colors/shapes + line-style cue
     legend_handles_a: list[Any] = []
     for t_u in planned_tasks:
         cids_t = {str(r["cluster_id"]) for r in timeline_trials_by_task.get(t_u, [])}
@@ -1695,7 +1973,7 @@ def plot_phase2_optimization_timeline(
         r1_n = len({c["cluster_id"] for c in r1_curves if c["task"] == t_u})
         r2_n = len({c["cluster_id"] for c in r2_curves if c["task"] == t_u})
         r3_t_tot = len(r3_planned_by_task.get(t_u, []))
-        r3_t_done = sum(1 for cid in r3_planned_by_task.get(t_u, []) if cid in r3_score_by_cid)
+        r3_t_done = sum(1 for cid in r3_planned_by_task.get(t_u, []) if cid in r3_test_metrics_by_cid)
         r3_lbl = f", R3:{r3_t_done}/{r3_t_tot}" if r3_t_tot else ""
         legend_handles_a.append(
             Line2D(
@@ -1714,20 +1992,6 @@ def plot_phase2_optimization_timeline(
         )
         legend_handles_a.append(
             Line2D([0], [0], color="#475569", linestyle=":", linewidth=1.7, alpha=0.55, label="R1 only → R3")
-        )
-    if r3_untrained:
-        legend_handles_a.append(
-            Line2D(
-                [0],
-                [0],
-                marker="o",
-                color="none",
-                markerfacecolor="#94a3b8",
-                markeredgecolor="none",
-                alpha=0.65,
-                markersize=7.0,
-                label="Untrained in R3",
-            )
         )
     if legend_handles_a:
         fig.legend(
@@ -1939,14 +2203,14 @@ def plot_phase2_optimization_timeline(
         )
 
     ax_c.set_title(
-        "C: Task Mean Raw Test Quality Over Wall-Clock Time (Round 3 Completed Clusters)",
+        "C: Task Mean Test Quality (max_up Normalized) Over Wall-Clock Time (Round 3 Completed Clusters)",
         fontsize=11.6,
         fontweight="bold",
         color="#111827",
         pad=9,
     )
     ax_c.set_xlabel("Date / Time (Trial / Cluster Completion Timestamp)", fontsize=10.2, fontweight="bold", color="#374151", labelpad=6)
-    ax_c.set_ylabel("Task Mean Raw Test Overall (%)", fontsize=10.2, fontweight="bold", color="#374151", labelpad=6)
+    ax_c.set_ylabel("Task Mean Test Overall (%)", fontsize=10.2, fontweight="bold", color="#374151", labelpad=6)
 
     total_opt_trials = sum(len(v) for v in (*r1_trials_by_task.values(), *r2_trials_by_task.values()))
     fig.suptitle(
@@ -1961,6 +2225,417 @@ def plot_phase2_optimization_timeline(
 
     tmp_png = unique_tmp_path(dest_path, suffix_ext=".png")
     fig.savefig(tmp_png, dpi=175)
+    os.replace(tmp_png, dest_path)
+    return dest_path
+
+
+def plot_final_qualities(
+    exp_dir: Path,
+    planned_tasks: list[str] | None = None,
+    out_path: Path | None = None,
+) -> Path | None:
+    """
+    Render the multi-panel Round 3 cluster quality landscape (`figures/final_qualities.png`)
+    using `max_up` test-normalized metrics:
+
+      - Row A (all tasks combined):
+          * A1: `Freq × IA`, color = Test `max_up` `Overall Score (%)` (untrained in gray).
+          * A2: `CWA Score (%) × OWA Score (%)`, color = Cluster Mean Frequency (`LogNorm`).
+      - Row B (per-GO-ontology breakdowns sharing A1's `Overall Score (%)` colorscale):
+          * B1: `MF` (`Freq × IA`, color = Test `max_up` `Overall Score (%)`).
+          * B2: `BP` (`Freq × IA`, color = Test `max_up` `Overall Score (%)`).
+          * B3: `CC` (`Freq × IA`, color = Test `max_up` `Overall Score (%)`).
+    """
+    import matplotlib.cm as cm
+    from matplotlib.colors import LinearSegmentedColormap, LogNorm, Normalize
+    from matplotlib.lines import Line2D
+
+    exp_dir = Path(exp_dir)
+    (
+        _exp_cfg,
+        planned_tasks,
+        _r2_sel,
+        r3_planned_by_task,
+        cluster_coords,
+        r3_test_metrics_by_cid,
+        _r1_tr,
+        _r2_tr,
+        timeline_trials_by_task,
+        _test_tl,
+    ) = _collect_phase2_r3_cluster_records(exp_dir, planned_tasks)
+
+    if not timeline_trials_by_task and not r3_test_metrics_by_cid:
+        return None
+
+    dest_path = out_path or (exp_dir / "figures" / "final_qualities.png")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    task_markers = {
+        "MF": "o",
+        "BP": "s",
+        "CC": "^",
+        "DEEPLOC": "D",
+    }
+    task_display = {
+        "MF": "MF",
+        "BP": "BP",
+        "CC": "CC",
+        "DEEPLOC": "DeepLoc",
+    }
+
+    r3_points: list[dict[str, Any]] = []
+    for t_u in planned_tasks:
+        for cid in r3_planned_by_task.get(t_u, []):
+            coords = cluster_coords.get(cid)
+            if not coords or coords.get("freq_mean") is None or coords.get("ia_mean") is None:
+                continue
+            m_info = r3_test_metrics_by_cid.get(cid)
+            r3_points.append(
+                {
+                    "task": t_u,
+                    "cluster_id": cid,
+                    "freq": max(1.0, float(coords["freq_mean"])),
+                    "ia": float(coords["ia_mean"]),
+                    "n_terms": int(coords.get("n_terms") or 30),
+                    "overall_pct": float(m_info["overall_pct"]) if (m_info and m_info.get("overall_pct") is not None) else None,
+                    "cwa_pct": float(m_info["cwa_pct"]) if (m_info and m_info.get("cwa_pct") is not None) else None,
+                    "owa_pct": float(m_info["owa_pct"]) if (m_info and m_info.get("owa_pct") is not None) else None,
+                }
+            )
+
+    if not r3_points:
+        return None
+
+    r3_trained = [p for p in r3_points if p["overall_pct"] is not None]
+    r3_untrained = [p for p in r3_points if p["overall_pct"] is None]
+    n_r3_total = sum(len(r3_planned_by_task.get(t, [])) for t in planned_tasks) or len(r3_points)
+    n_r3_done = len(r3_trained)
+
+    # Colorscale 1 (shared across A1, B1, B2, B3): Test max_up Overall Score (%)
+    base_plasma = matplotlib.colormaps["plasma"]
+    ov_cmap = LinearSegmentedColormap.from_list("plasma_fq", base_plasma(np.linspace(0.03, 0.89, 256)))
+    if r3_trained:
+        ov_vals = [float(p["overall_pct"]) for p in r3_trained]
+        ov_min, ov_max = min(ov_vals), max(ov_vals)
+    else:
+        ov_min, ov_max = 40.0, 90.0
+    if ov_max - ov_min < 2.0:
+        ov_min = max(0.0, ov_min - 2.0)
+        ov_max = min(100.0, ov_max + 2.0)
+    ov_norm = Normalize(vmin=ov_min, vmax=ov_max)
+
+    # Colorscale 2 (A2): Cluster Mean Frequency (log scale)
+    base_viridis = matplotlib.colormaps["viridis"]
+    freq_cmap = LinearSegmentedColormap.from_list("viridis_fq", base_viridis(np.linspace(0.04, 0.94, 256)))
+    all_freqs = [p["freq"] for p in (r3_trained if r3_trained else r3_points)]
+    f_min, f_max = min(all_freqs), max(all_freqs)
+    if f_max <= f_min * 1.05:
+        f_min = max(1.0, 0.8 * f_min)
+        f_max = max(f_min * 2.0, 1.25 * f_max)
+    freq_norm = LogNorm(vmin=f_min, vmax=f_max)
+
+    def _pt_size(n_terms: int, trained: bool, compact: bool = False) -> float:
+        frac = max(0.0, min(1.0, (float(n_terms) - 15.0) / 33.0))
+        base_s = (36.0 + frac * 62.0) if compact else (48.0 + frac * 84.0)
+        return base_s if trained else 0.68 * base_s
+
+    fig = Figure(figsize=(18.6, 11.2), dpi=180, facecolor="#fbfaf8")
+    FigureCanvasAgg(fig)
+    gs = fig.add_gridspec(
+        2,
+        1,
+        left=0.052,
+        right=0.955,
+        top=0.875,
+        bottom=0.064,
+        height_ratios=[1.08, 0.96],
+        hspace=0.30,
+    )
+    gs_a = gs[0].subgridspec(
+        1,
+        5,
+        width_ratios=[1.0, 0.028, 0.11, 1.0, 0.028],
+        wspace=0.05,
+    )
+    gs_b = gs[1].subgridspec(1, 3, wspace=0.18)
+
+    ax_a1 = fig.add_subplot(gs_a[0, 0])
+    cax_a1 = fig.add_subplot(gs_a[0, 1])
+    ax_a2 = fig.add_subplot(gs_a[0, 3])
+    cax_a2 = fig.add_subplot(gs_a[0, 4])
+    ax_b1 = fig.add_subplot(gs_b[0, 0])
+    ax_b2 = fig.add_subplot(gs_b[0, 1])
+    ax_b3 = fig.add_subplot(gs_b[0, 2])
+
+    for ax in (ax_a1, ax_a2, ax_b1, ax_b2, ax_b3):
+        ax.set_facecolor("#f4f6f9")
+        ax.grid(True, which="major", linestyle="-", linewidth=0.7, color="#ffffff", alpha=0.95, zorder=1)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#475569")
+        ax.spines["bottom"].set_color("#475569")
+
+    # ---------------- A1: All Tasks — Freq x IA (Color = Test Overall Score %) ----------------
+    for t_u in planned_tasks:
+        sub_u = [p for p in r3_untrained if p["task"] == t_u]
+        if sub_u:
+            ax_a1.scatter(
+                [p["freq"] for p in sub_u],
+                [p["ia"] for p in sub_u],
+                s=[_pt_size(p["n_terms"], trained=False) for p in sub_u],
+                color="#94a3b8",
+                alpha=0.40,
+                marker=task_markers.get(t_u, "o"),
+                edgecolors="none",
+                zorder=2,
+            )
+    for t_u in planned_tasks:
+        sub_tr = sorted(
+            [p for p in r3_trained if p["task"] == t_u],
+            key=lambda x: float(x["overall_pct"]),
+        )
+        if sub_tr:
+            ax_a1.scatter(
+                [p["freq"] for p in sub_tr],
+                [p["ia"] for p in sub_tr],
+                c=[float(p["overall_pct"]) for p in sub_tr],
+                s=[_pt_size(p["n_terms"], trained=True) for p in sub_tr],
+                cmap=ov_cmap,
+                norm=ov_norm,
+                marker=task_markers.get(t_u, "o"),
+                alpha=0.92,
+                edgecolors="none",
+                zorder=5 if t_u == "DEEPLOC" else 4,
+            )
+    ax_a1.set_xscale("log")
+    ax_a1.grid(True, which="minor", axis="x", linestyle=":", linewidth=0.45, color="#e2e8f0", zorder=1)
+    mean_ov_str = f" · mean = {np.mean([float(p['overall_pct']) for p in r3_trained]):.1f}%" if r3_trained else ""
+    ax_a1.set_title(
+        f"A1: All Tasks — Freq × IA ({n_r3_done}/{n_r3_total} trained{mean_ov_str})",
+        fontsize=11.3,
+        fontweight="bold",
+        color="#111827",
+        pad=9,
+    )
+    ax_a1.set_xlabel("Cluster Mean Frequency (log scale)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
+    ax_a1.set_ylabel("Mean Information Accretion (IA)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
+
+    sm_ov = cm.ScalarMappable(norm=ov_norm, cmap=ov_cmap)
+    sm_ov.set_array([])
+    cbar_ov = fig.colorbar(sm_ov, cax=cax_a1, orientation="vertical")
+    cbar_ov.outline.set_linewidth(0.75)
+    cbar_ov.outline.set_edgecolor("#475569")
+    cbar_ov.ax.tick_params(labelsize=8.2, colors="#334155", length=2.5, pad=2)
+    cbar_ov.set_label("Test Overall Score (%, max_up)", fontsize=9.2, fontweight="bold", color="#374151", labelpad=4)
+
+    # ---------------- A2: All Tasks — CWA Score x OWA Score (Color = Freq) ----------------
+    cwa_owa_pts = [p for p in r3_trained if p["cwa_pct"] is not None and p["owa_pct"] is not None]
+    if cwa_owa_pts:
+        cwas = [float(p["cwa_pct"]) for p in cwa_owa_pts]
+        owas = [float(p["owa_pct"]) for p in cwa_owa_pts]
+        x_pad = max(3.5, 0.08 * (max(cwas) - min(cwas) + 1e-6))
+        y_pad = max(3.0, 0.08 * (max(owas) - min(owas) + 1e-6))
+        x_lo, x_hi = max(0.0, min(cwas) - x_pad), min(102.0, max(cwas) + x_pad)
+        y_lo, y_hi = max(0.0, min(owas) - y_pad), min(102.0, max(owas) + y_pad)
+        ax_a2.set_xlim(x_lo, x_hi)
+        ax_a2.set_ylim(y_lo, y_hi)
+
+        xs_iso = np.linspace(x_lo, x_hi, 200)
+        for iso_ov in (40, 50, 60, 70, 80, 90):
+            ys_iso = 2.0 * iso_ov - xs_iso
+            mask_iso = (ys_iso >= y_lo) & (ys_iso <= y_hi)
+            if np.any(mask_iso):
+                ax_a2.plot(
+                    xs_iso[mask_iso],
+                    ys_iso[mask_iso],
+                    linestyle="--",
+                    linewidth=0.8,
+                    color="#cbd5e1",
+                    alpha=0.85,
+                    zorder=2,
+                )
+
+        for t_u in planned_tasks:
+            sub_co = sorted(
+                [p for p in cwa_owa_pts if p["task"] == t_u],
+                key=lambda x: float(x["freq"]),
+            )
+            if sub_co:
+                ax_a2.scatter(
+                    [float(p["cwa_pct"]) for p in sub_co],
+                    [float(p["owa_pct"]) for p in sub_co],
+                    c=[float(p["freq"]) for p in sub_co],
+                    s=[_pt_size(p["n_terms"], trained=True) for p in sub_co],
+                    cmap=freq_cmap,
+                    norm=freq_norm,
+                    marker=task_markers.get(t_u, "o"),
+                    alpha=0.92,
+                    edgecolors="none",
+                    zorder=5 if t_u == "DEEPLOC" else 4,
+                )
+    else:
+        ax_a2.text(
+            0.5,
+            0.5,
+            "No completed Round 3 CWA/OWA test metrics yet",
+            transform=ax_a2.transAxes,
+            ha="center",
+            va="center",
+            fontsize=10.0,
+            color="#94a3b8",
+            style="italic",
+        )
+
+    ax_a2.set_title(
+        "A2: All Tasks — Test CWA Score vs. OWA Score (Color = Frequency)",
+        fontsize=11.3,
+        fontweight="bold",
+        color="#111827",
+        pad=9,
+    )
+    ax_a2.set_xlabel("Test CWA Score (%, max_up)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
+    ax_a2.set_ylabel("Test OWA Score (%, max_up)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
+
+    sm_freq = cm.ScalarMappable(norm=freq_norm, cmap=freq_cmap)
+    sm_freq.set_array([])
+    cbar_freq = fig.colorbar(sm_freq, cax=cax_a2, orientation="vertical")
+    cbar_freq.outline.set_linewidth(0.75)
+    cbar_freq.outline.set_edgecolor("#475569")
+    cbar_freq.ax.tick_params(labelsize=8.2, colors="#334155", length=2.5, pad=2)
+    cbar_freq.set_label("Cluster Mean Frequency (log)", fontsize=9.2, fontweight="bold", color="#374151", labelpad=4)
+
+    # ---------------- B1 (MF), B2 (BP), B3 (CC): Per-Ontology Freq x IA ----------------
+    for panel_lbl, ont_u, ax_b in (("B1", "MF", ax_b1), ("B2", "BP", ax_b2), ("B3", "CC", ax_b3)):
+        pts_ont = [p for p in r3_points if p["task"] == ont_u]
+        tr_ont = sorted(
+            [p for p in pts_ont if p["overall_pct"] is not None],
+            key=lambda x: float(x["overall_pct"]),
+        )
+        un_ont = [p for p in pts_ont if p["overall_pct"] is None]
+        n_tot_o = len(r3_planned_by_task.get(ont_u, [])) or len(pts_ont)
+        n_done_o = len(tr_ont)
+
+        if un_ont:
+            ax_b.scatter(
+                [p["freq"] for p in un_ont],
+                [p["ia"] for p in un_ont],
+                s=[_pt_size(p["n_terms"], trained=False, compact=True) for p in un_ont],
+                color="#94a3b8",
+                alpha=0.42,
+                marker=task_markers.get(ont_u, "o"),
+                edgecolors="none",
+                zorder=2,
+            )
+        if tr_ont:
+            ax_b.scatter(
+                [p["freq"] for p in tr_ont],
+                [p["ia"] for p in tr_ont],
+                c=[float(p["overall_pct"]) for p in tr_ont],
+                s=[_pt_size(p["n_terms"], trained=True, compact=True) for p in tr_ont],
+                cmap=ov_cmap,
+                norm=ov_norm,
+                marker=task_markers.get(ont_u, "o"),
+                alpha=0.93,
+                edgecolors="none",
+                zorder=4,
+            )
+        if pts_ont:
+            ax_b.set_xscale("log")
+            ax_b.grid(True, which="minor", axis="x", linestyle=":", linewidth=0.45, color="#e2e8f0", zorder=1)
+        else:
+            ax_b.text(
+                0.5,
+                0.5,
+                f"No {ont_u} clusters scheduled",
+                transform=ax_b.transAxes,
+                ha="center",
+                va="center",
+                fontsize=9.8,
+                color="#94a3b8",
+                style="italic",
+            )
+
+        mean_o_str = f" · mean = {np.mean([float(p['overall_pct']) for p in tr_ont]):.1f}%" if tr_ont else ""
+        ax_b.set_title(
+            f"{panel_lbl}: {ont_u} — Freq × IA ({n_done_o}/{n_tot_o} trained{mean_o_str})",
+            fontsize=11.0,
+            fontweight="bold",
+            color="#111827",
+            pad=8,
+        )
+        ax_b.set_xlabel("Cluster Mean Frequency (log scale)", fontsize=9.6, fontweight="bold", color="#374151", labelpad=5)
+        if ont_u == "MF":
+            ax_b.set_ylabel("Mean Information Accretion (IA)", fontsize=9.8, fontweight="bold", color="#374151", labelpad=5)
+
+    # Top shared legend (marker shapes per task + untrained gray + size note)
+    leg_handles: list[Any] = []
+    for t_u in planned_tasks:
+        if not r3_planned_by_task.get(t_u):
+            continue
+        d_cnt = sum(1 for p in r3_trained if p["task"] == t_u)
+        t_cnt = len(r3_planned_by_task.get(t_u, []))
+        leg_handles.append(
+            Line2D(
+                [0],
+                [0],
+                marker=task_markers.get(t_u, "o"),
+                color="none",
+                markerfacecolor="#475569",
+                markeredgecolor="none",
+                markersize=7.5,
+                label=f"{task_display.get(t_u, t_u)} ({d_cnt}/{t_cnt})",
+            )
+        )
+    if r3_untrained:
+        leg_handles.append(
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="none",
+                markerfacecolor="#94a3b8",
+                markeredgecolor="none",
+                alpha=0.55,
+                markersize=7.0,
+                label="Untrained cluster",
+            )
+        )
+    leg_handles.append(
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="none",
+            markerfacecolor="#cbd5e1",
+            markeredgecolor="#475569",
+            markersize=9.0,
+            label="Marker area ∝ cluster categories (n_terms)",
+        )
+    )
+    fig.legend(
+        handles=leg_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.50, 0.930),
+        ncol=len(leg_handles),
+        fontsize=8.8,
+        frameon=True,
+        facecolor="#ffffff",
+        edgecolor="#e5e7eb",
+        framealpha=0.96,
+        columnspacing=1.3,
+    )
+
+    fig.suptitle(
+        f"Round 3 Final Cluster Qualities — Test Ensemble (max_up Normalized · {n_r3_done}/{n_r3_total} clusters)\n"
+        f"{exp_dir.name}",
+        fontsize=12.6,
+        fontweight="bold",
+        color="#111827",
+        y=0.978,
+    )
+
+    tmp_png = unique_tmp_path(dest_path, suffix_ext=".png")
+    fig.savefig(tmp_png, dpi=180)
     os.replace(tmp_png, dest_path)
     return dest_path
 

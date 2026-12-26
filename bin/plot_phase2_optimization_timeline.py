@@ -28,6 +28,7 @@ if str(PROJECT_DIR / "bin") not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR / "bin"))
 
 from proteo_prism.phase2_optimization import (  # noqa: E402
+    plot_final_qualities,
     plot_phase2_hyperparameter_spaces,
     plot_phase2_optimization_timeline,
 )
@@ -98,26 +99,21 @@ def main() -> None:
     rendered = 0
     for exp_dir in exp_dirs:
         out_overall = _refresh_overall_progress_if_configured(exp_dir)
-        if out_overall is not None:
-            out_timeline = exp_dir / "figures" / "phase2_optimization_progression.png"
-            out_hp = exp_dir / "figures" / "phase2_hyperparameter_spaces.png"
-            if not out_timeline.is_file():
-                out_timeline = plot_phase2_optimization_timeline(exp_dir=exp_dir)
-            if not out_hp.is_file():
-                out_hp = plot_phase2_hyperparameter_spaces(exp_dir=exp_dir)
-        else:
-            out_timeline = plot_phase2_optimization_timeline(exp_dir=exp_dir)
-            out_hp = plot_phase2_hyperparameter_spaces(exp_dir=exp_dir)
+        out_timeline = plot_phase2_optimization_timeline(exp_dir=exp_dir)
+        out_final_q = plot_final_qualities(exp_dir=exp_dir)
+        out_hp = plot_phase2_hyperparameter_spaces(exp_dir=exp_dir)
 
-        if out_overall is not None or out_timeline is not None or out_hp is not None:
+        if any(x is not None for x in (out_overall, out_timeline, out_final_q, out_hp)):
             rendered += 1
             print(f"[ok] {exp_dir.name}:")
             if out_overall is not None and out_overall.is_file():
-                print(f"     overall  -> {out_overall}")
+                print(f"     overall   -> {out_overall}")
             if out_timeline is not None and Path(out_timeline).is_file():
-                print(f"     timeline -> {out_timeline}")
+                print(f"     timeline  -> {out_timeline}")
+            if out_final_q is not None and Path(out_final_q).is_file():
+                print(f"     qualities -> {out_final_q}")
             if out_hp is not None and Path(out_hp).is_file():
-                print(f"     hp_space -> {out_hp}")
+                print(f"     hp_space  -> {out_hp}")
         else:
             print(f"[skip] {exp_dir.name}: no completed optimization trials yet")
 

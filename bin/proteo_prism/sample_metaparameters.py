@@ -9,21 +9,21 @@
 base_hyperparameter_space = {
     "ranges": {
         "max_depth": [4, 9],
-        "min_data_in_leaf": [1, 50],
-        "min_gain_to_split": [0.1, 4.0],
-        "max_bin": [64, 96, 128, 192, 255, 255],
+        "min_data_in_leaf": [1, 60],
+        "min_gain_to_split": [0.1, 5.0],
+        "max_bin": [128, 192, 255, 255],
         # Regularização e Otimização
         "lr_exponent": [1,4],
         "lr_base": [1, 9], #lr = lr_base * (10 ** (-lr_exponent))
-        "lambda_l2": [0.5, 1, 3, 6, 12, 24, 48, 72, 96, 128, 152],
+        "lambda_l2": [0.25, 0.5, 1, 3, 6, 12, 24, 48, 72, 96, 128],
         #"use_hess": [True],
-        "gd_steps": [1, 2],
+        "gd_steps": [2],
         # Amostragem (Controle de Overfitting)
         "colsample": [0.025, 0.8],
         "subsample": [0.2, 0.95],
         # Controle de Treinamento
-        "ntrees": [4000, 32000],
-        "es": [80, 300],
+        "ntrees": [4000, 36000],
+        "es": [120, 300],
         "Random Falses Min Perc": [0.15, 0.29]
     },
     "types": {

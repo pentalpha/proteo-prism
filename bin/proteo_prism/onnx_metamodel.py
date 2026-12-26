@@ -814,7 +814,12 @@ def _compute_pooling_slices(
         dims = [int(embed_dims_manifest[p]) for p in poolings]
         if sum(dims) != feature_dim:
             dims = []
-    known_aux_dims = {"interpro": 32, "taxid": 32}
+    known_aux_dims = {
+        "interpro": 32,
+        "taxid": 32,
+        "physic_core6_5bins": 6,
+        "physic_core8_4bins": 8,
+    }
     if not dims:
         unknown_pools = [p for p in poolings if p not in known_aux_dims]
         known_sum = sum(known_aux_dims[p] for p in poolings if p in known_aux_dims)
