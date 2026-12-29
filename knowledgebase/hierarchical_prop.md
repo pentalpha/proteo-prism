@@ -156,3 +156,245 @@ O comportamento de qualquer método acima depende de **quais arestas** conectam 
 | `cond_relaxed` | Propagação Condicional Relaxada ("OU": $1 - \prod(1 - P)$) | **`[Não testar ainda]`** Vetor de *priors* empíricos do treino (`prior.npy`) para ancestrais ausentes + recalibração via stacking (GCN) / treino condicional puro | Mode 1 (`U900`), `fix_conditional`, Ch. d (3º lugar) |
 | `cond_strict` | Propagação Condicional Estrita ("E": $\prod P$) | **`[Não testar ainda]`** Vetor de *priors* empíricos do treino (`prior.npy`) para ancestrais ausentes + recalibração via stacking (GCN) / treino condicional puro | Mode 2 (`U900`), Ch. c (3º lugar) |
 | `gcn_stacking` | Stacking Hierárquico com Rede Convolucional de Grafo (GCN) | **`[Não testar ainda]`** Treinamento supervisionado PyTorch sobre OOFs, embeddings aprendíveis de termos, *priors* e features GOA externas | Stacking final do 2º e 3º lugares do CAFA 6 |
+
+## 6. Propagação Integrativa e Regularização Multi-Relacional (Estágio 2 — Pós-Processamento)
+
+Em vez de alterar a matriz de alvos durante o treinamento dos modelos GBDT, as hipóteses integrativas serão avaliadas como uma **rodada posterior de regularização em pós-processamento (Estágio 2)**. O objetivo é preservar a espinha dorsal monotônica já validada por `is_a` e `part_of` e testar se sinais inter-ontologias, relações semânticas adicionais e predições externas de localização subcelular (DeepLoc) refinam as probabilidades sem introduzir falsos positivos.
+
+### Hipóteses sob Teste
+
+* **[HP1 — Conectividade Inter-Ontologias]:** Substituir os três grafos isolados (`go-basic`) pelo grafo unificado com conexões entre aspectos (`go.obo`) melhora os scores globais e por subontologia? 
+* **[HP1.9 — Conectividade MF -> {BP,CC}]:** Como MF tem resultados muito melhores que BP e CC, podemos usar MF para melhorar os outros dois?
+* **[HP2 — Regularização Multi-Relacional Ponderada]:** Incorporar relações adicionais do GO (`occurs_in`, `regulates`, `positively_regulates`, `negatively_regulates`, `happens_during`, `starts_during`, `ends_during`) com **pesos relacionais distintos** — comparando múltiplos perfis de atenuação — supera tanto o baseline do Estágio 1 quanto o uso de pesos uniformes ($w_r = 1{,}0$)?
+* **[HP3 — Qualidade de cada termo GO como peso]:** Testar formas de condicionar propagação de pesos a qualidade de predição dos termos, partindo de principio de que termos mal-classificados não deveriam ser tão propagados;
+* **[HP4 — Ancoragem Externa DeepLoc $\rightarrow$ GO-CC]:** Conectar as predições de localização subcelular do DeepLoc ao grafo GO-CC via `uniprotkb_sl2go` melhora `CC` (e, em conjunto com HP1/HP2, propaga ganhos para `BP`/`MF` via `occurs_in`)?
+
+---
+
+### 6.1. Pipeline em Dois Estágios (com Re-Projeção Opcional)
+
+Para isolar o efeito real das novas conexões sem corromper o ganho obtido na Seção 5.3, o fluxo operacional é desacoplado:
+
+1. **Estágio 1 — Regularização Intra-Ontologia Estrita ($P_{\text{raw}} \rightarrow P^{(1)}$):**
+Aplica o vencedor da Seção 5.3 (`pure_minmax_triple` sobre `is_a` + `part_of` intra-aspecto, peso $1{,}0$).
+2. **Estágio 2 — Regularização Integrativa ($P^{(1)} \rightarrow P^{(2)}$):**
+Aplica os operadores integrativos de **HP1**, **HP2** e/ou **HP4** sobre $P^{(1)}$ com atenuação relacional $w_r$ e fator de mistura residual $\gamma \in (0, 1]$:
+
+$$P^{(2)}(N) = (1 - \gamma)\,P^{(1)}(N) + \gamma\,P_{\text{integ}}^{(w)}(N)$$
+
+
+
+*(Testar também a variante de estágio único — aplicando `go.obo` diretamente sobre $P_{\text{raw}}$ — como controle de ablação.)*
+3. **Estágio 3 (Opcional) — Re-Projeção Topológica Intra-Ontologia ($P^{(2)} \rightarrow P^{(3)}$):**
+Quando o Estágio 2 eleva ou reduz um termo $N$ via aresta externa (ex.: `DeepLoc` $\rightarrow$ `CC`, ou `BP` $\xrightarrow{\text{occurs\_in}}$ `CC`), re-aplicar `pure_minmax_triple` (ou `max_up`) estritamente sobre `is_a` + `part_of` propaga o novo sinal para ancestrais/descendentes locais e controla `GO_TPR_Viol_Pct`.
+
+---
+
+### 6.2. HP1 — Grafo GO Interconectado (`go.obo`) e Protocolo Anti-Ciclos
+
+* **Fonte do grafo:** `[https://purl.obolibrary.org/obo/go.obo](https://purl.obolibrary.org/obo/go.obo)` (*Core ontology*). Diferentemente do `go-basic.obo`, o `go.obo` inclui ligações entre diferentes aspectos do GO (por exemplo, `MF` $\xrightarrow{\text{part\_of}}$ `BP`, `BP/MF` $\xrightarrow{\text{occurs\_in}}$ `CC`, e relações `regulates*` entre `MF` e `BP`), mas também contém relações que quebram a aciclicidade.
+
+#### Protocolo Obrigatório de Saneamento e Verificação de DAG
+
+Antes de executar qualquer travessia topológica (*preorder*/*postorder*) sobre qualquer subconjunto de relações $R$:
+
+1. **Lista de Exclusão Permanente ($w_r = 0{,}0$):**
+* **Metadados:** descartar `has_ontology_root_term` e `term_tracker_item`.
+* **Aresta inversa (`has_part`):** excluir **obrigatoriamente**. Por ser o inverso estrutural de `part_of`, `has_part` cria ciclos triviais de comprimento 2 ($A \xrightarrow{\text{part\_of}} B \xrightarrow{\text{has\_part}} A$) e induz propagação *top-down* biologicamente inválida (possuir um complexo não implica possuir todas as suas subunidades).
+
+
+2. **Teste Formal de Aciclicidade por Subconjunto $R$:**
+* Construir $G_R$ contendo apenas as arestas em $R$ e verificar `nx.is_directed_acyclic_graph(G_R)`.
+* Caso existam ciclos em algum subconjunto candidato, listar os componentes fortemente conexos (`nx.strongly_connected_components(G_R)` com tamanho $> 1$) e registrar quais tipos de relação fecham o ciclo.
+* **Política de resolução de ciclos:** (a) remover o tipo de aresta causador do ciclo nas travessias em cascata, **ou** (b) restringir as relações cíclicas a uma atualização **1-passo (estilo Jacobi)** lendo apenas $P^{(1)}$, que não requer ordenação topológica nem DAG.
+
+
+
+#### Decomposição Experimental de HP1 (Isolando Conectividade vs. Pesos)
+
+* **`HP1a` (`go_obo_core_cross`):** Apenas `is_a` + `part_of` do `go.obo` (peso $1{,}0$), habilitando especificamente as ligações `part_of` entre aspectos (ex.: `MF` $\rightarrow$ `BP`).
+* **`HP1b` (`go_obo_plus_occurs`):** `HP1a` + `occurs_in` (ponte espacial `BP`/`MF` $\rightarrow$ `CC`).
+* **`HP1c` (`go_obo_plus_reg`):** `HP1b` + família `regulates` (`regulates`, `positively_regulates`, `negatively_regulates`).
+* **`HP1d` (`go_obo_all_valid`):** `HP1c` + família temporal (`happens_during`, `starts_during`, `ends_during`).
+
+---
+
+### 6.3. HP2 — Relações Adicionais, Operadores Ponderados e Experimento de Pesos Relacionais
+
+#### Taxonomia Biológica e Direcionalidade Assimétrica das Relações
+
+Um erro crítico em pós-processamento multi-relacional é aplicar `max_up` e `min_down` de forma cega e simétrica em todas as relações. Cada família possui implicação lógica distinta:
+
+| Família | Relações no `go.obo` | Implicação Biológica ($C \xrightarrow{r} P$) | Suporte *Bottom-Up* ($C \Rightarrow P$) | Teto *Top-Down* ($\neg P \Rightarrow \neg C$) |
+| --- | --- | --- | --- | --- |
+| **Estrutural (Backbone)** | `is_a`, `part_of` | Identidade ou inclusão direta no processo/complexo | **Sim (Forte, $w = 1{,}0$)** | **Sim (Forte, $w = 1{,}0$)** |
+| **Espacial / Topológica** | `occurs_in` | Se o processo $C$ ocorre no compartimento $P$, a proteína precisa estar em $P$ | **Sim (Alto)** — executar $C$ implica presença em $P$ | **Sim (Moderado/Alto)** — ausência em $P$ desfavorece $C$ |
+| **Modulação Funcional** | `regulates`, `positively_regulates`, `negatively_regulates` | $C$ modula a taxa/início de $P$, mas não executa $P$ diretamente (inibidores frequentemente têm domínios distintos dos executores) | **Parcial (Atenuado)** — envolvimento na via sem execução direta | **Não recomendado (ou muito fraco)** — não executar $P$ *não* impede a proteína de regular $P$ |
+| **Co-ocorrência Temporal** | `happens_during`, `starts_during`, `ends_during` | $C$ compartilha janela temporal com $P$ sem dependência bioquímica estrita | **Fraco (Suavização)** — sinal contextual mínimo | **Não recomendado** — ausência de $P$ não invalida $C$ |
+| **Excluídas** | `has_part`, `has_ontology_root_term`, `term_tracker_item` | Inversa top-down / metadados administrativos | **Descartar ($w = 0{,}0$)** | **Descartar ($w = 0{,}0$)** |
+
+#### Formulação Matemática dos Operadores Ponderados em Pós-Processamento
+
+Dado um peso relacional $w_r \in [0, 1]$ para cada aresta $m \xrightarrow{r} N$ (filho/origem $\rightarrow$ pai/destino):
+
+1. **Reforço *Bottom-Up* Atenuado (`weighted_max_up`):**
+Quanto menor $w_r$, menor o impulso transferido de $m$ para $N$ (em $w_r = 0$, o operador é estritamente neutro):
+
+$$P_{\max}^{(w)}(N) = \max\!\left(P^{(1)}(N),\; \max_{(m \xrightarrow{r} N)} \bigl(w_r \cdot P^{(1)}(m)\bigr)\right)$$
+
+
+2. **Teto *Top-Down* Relaxado (`weighted_min_down` — atenção à inversão!):**
+Em `min_down`, multiplicar o pai por $w_r < 1$ tornaria o teto *mais restritivo* do que $w_r = 1$ (comportamento invertido). A formulação matematicamente consistente (implicação *fuzzy* linear) relaxa o teto em direção a $1{,}0$ conforme $w_r \to 0$:
+
+$$c_{\text{down}}(k \xrightarrow{r} N) = 1 - w_r \cdot \bigl(1 - P^{(1)}(k)\bigr) = w_r \cdot P^{(1)}(k) + (1 - w_r)$$
+
+
+$$P_{\min}^{(w)}(N) = \min\!\left(P^{(1)}(N),\; \min_{(N \xrightarrow{r} k)} c_{\text{down}}(k \xrightarrow{r} N)\right)$$
+
+
+* Verifica os extremos: para $w_r = 1{,}0$, $c_{\text{down}} = P^{(1)}(k)$ (`min_down` puro); para $w_r = 0{,}0$, $c_{\text{down}} = 1{,}0$ (neutro).
+* Recomenda-se restringir `weighted_min_down` apenas a `is_a`, `part_of` e `occurs_in` (definindo $w_r^{\text{down}} = 0$ para `regulates*` e `*_during`), testando a versão simétrica apenas como ablação.
+
+
+3. **Combinação Residual de Estágio 2:**
+* **Apenas reforço *bottom-up*:** $P^{(2)}(N) = (1 - \gamma)\,P^{(1)}(N) + \gamma\,P_{\max}^{(w)}(N)$
+* **Bidirecional (análogo ao `pure_minmax_triple`):** $P^{(2)}(N) = (1 - \gamma)\,P^{(1)}(N) + \frac{\gamma}{2}\,P_{\max}^{(w)}(N) + \frac{\gamma}{2}\,P_{\min}^{(w)}(N)$
+
+
+4. **Regime de Travessia (1-Salto vs. Cascata):**
+* **1-Salto (Jacobi sobre $P^{(1)}$):** cada aresta adicional transfere sinal apenas entre vizinhos diretos, impedindo difusão excessiva e dispensando aciclicidade global.
+* **Cascata (*in-place* sobre DAG):** aplica multiplicação cumulativa ao longo de caminhos ($w_{r_1} \cdot w_{r_2} \cdots$), atenuando naturalmente cadeias longas de relações indiretas.
+
+
+
+#### Experimento de Varredura de Pesos Relacionais (Obrigatório em HP2)
+
+Para evitar escolhas arbitrárias e quantificar a sensibilidade do F-max aos pesos, o experimento deve comparar sistematicamente **cinco regimes de ponderação**, além de uma **ablação individual por família**:
+
+| Perfil de Pesos (ID) | `is_a` / `part_of` | `occurs_in` | `regulates` / `pos_reg` | `neg_reg` | `happens_` / `starts_` / `ends_during` | Racional Experimental |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`W_uniform`** *(controle)* | 1,00 | 1,00 | 1,00 | 1,00 | 1,00 | Sem atenuação; prova se ponderar realmente supera tratar todas as arestas como equivalentes |
+| **`W_compressed_05`** *(escala $\ge 0{,}5$)* | 1,00 | 0,90 | 0,75 | 0,65 | 0,50 | Espectro positivo comprimido acima do ponto central $0{,}5$ (protege relações fracas contra corte em *thresholds* intermediários do F-max) |
+| **`W_wide`** *(espectro amplo)* | 1,00 | 0,85 | 0,50 | 0,40 | 0,25 | Separação acentuada entre colocalização forte, modulação intermediária e co-ocorrência temporal fraca |
+| **`W_conservative`** *(alta atenuação)* | 1,00 | 0,60 | 0,30 | 0,20 | 0,10 | Regularização suave voltada a pós-processamento (minimiza risco de falsos positivos sobre um $P^{(1)}$ já calibrado) |
+| **`W_spatial_only`** *(ablação)* | 1,00 | $\{0{,}25,\, 0{,}50,\, 0{,}75,\, 0{,}90,\, 1{,}00\}$ | 0,00 | 0,00 | 0,00 | Varredura unidimensional apenas sobre `occurs_in` |
+
+**Protocolo Complementar de Sensibilidade e Otimização de Pesos:**
+
+1. **Ablação *Leave-One-Family-In*:** testar isoladamente (a) apenas `occurs_in`, (b) apenas `regulates*`, e (c) apenas `*_during`, variando o peso da família em $\{0{,}10,\, 0{,}25,\, 0{,}50,\, 0{,}75,\, 0{,}90,\, 1{,}00\}$.
+2. **Varredura do Fator de Mistura $\gamma$:** cruzar os melhores perfis com $\gamma \in \{0{,}05,\, 0{,}10,\, 0{,}25,\, 0{,}50,\, 1{,}00\}$ (inspirado no comportamento ótimo de `--lr 0.1` no `step_c6.py`).
+3. **Busca Otimizada em Validação (OOF) — `W_opt`:** otimizar o vetor contínuo $(w_{\text{occ}}, w_{\text{reg}}, w_{\text{neg}}, w_{\text{tmp}}, \gamma)$ via *Random Search* ou *Optuna* estritamente sobre predições de validação (*Out-of-Fold*) e avaliar a combinação vencedora **uma única vez** no conjunto de teste, evitando *overfitting* de pós-processamento.
+
+---
+
+### 6.4. HP4 — Integração DeepLoc $\rightarrow$ GO-CC (`uniprotkb_sl2go`)
+
+O projeto já dispõe de preditores dedicados de localização subcelular (`DEEPLOC`) treinados sobre os mesmos embeddings proteicos com alto desempenho (~72,8% no *Sort Score*). Como a subontologia `CC` ainda apresenta forte dependência estrutural (saltou de `18,186` em `raw` para `58,181` em `pure_minmax_triple`), ancorar `CC` nas predições do DeepLoc é uma via promissora de ganho complementar.
+
+* **Tabela de mapeamento oficial:** `[https://current.geneontology.org/ontology/external2go/uniprotkb_sl2go](https://current.geneontology.org/ontology/external2go/uniprotkb_sl2go)` (mapeia termos `UniProtKB-SubCell:SL-xxxx` $\rightarrow$ `GO:xxxxxxx` em `CC`).
+
+Não existe uma tabela oficial "DeepLoc-para-GO-CC" publicada pelos autores do DeepLoc, mas existe um **mapeamento oficial e direto via UniProt**: como as classes do DeepLoc são extraídas do vocabulário controlado de localização subcelular do UniProtKB/Swiss-Prot (`subcell.txt`, códigos `SL-xxxx`), basta conectar esse vocabulário à tabela oficial **`uniprotkb_sl2go`**, mantida pelo consórcio Gene Ontology / EBI-GOA (`GO_REF:0000044`).
+
+> **Nota sobre o formato do dataset:** O conjunto principal do DeepLoc 2.0 (Swiss-Prot) contém **28.303 proteínas** (cerca de 30 mil somando o teste independente do HPA) distribuídas em **10 compartimentos** + a flag binária `Membrane`. Já o DeepLoc 2.1 acrescenta **4 classes de associação à membrana** (*Transmembrane*, *Peripheral*, *Lipid-anchored* e *Soluble*), totalizando até **15 colunas binárias** quando combinadas.
+
+### Mapeamento de referência (DeepLoc → UniProt SL → GO-CC)
+
+| Classe DeepLoc | Código UniProt SL | Termo(s) GO-CC raiz equivalentes | Observação de equivalência |
+| --- | --- | --- | --- |
+| **Cytoplasm** | `SL-0086` | `GO:0005737` (*cytoplasm*) | **Atenção:** no DeepLoc cobre citosol + citoesqueleto (`GO:0005856`); no GO-CC, `GO:0005737` inclui organelas via propagação. |
+| **Nucleus** | `SL-0191` | `GO:0005634` (*nucleus*) | Equivalência direta (1-para-1 no termo raiz). |
+| **Extracellular** | `SL-0243` (*Secreted*) | `GO:0005576` (*extracellular region*) / `GO:0005615` (*extracellular space*) | `GO:0005576` é o termo mais abrangente e usual em mapeamentos. |
+| **Cell membrane** | `SL-0039` | `GO:0005886` (*plasma membrane*) | Equivalência direta. |
+| **Mitochondrion** | `SL-0173` | `GO:0005739` (*mitochondrion*) | Equivalência direta. |
+| **Plastid** | `SL-0209` | `GO:0009536` (*plastid*) | Inclui *chloroplast* (`GO:0009507`) como subclasse. |
+| **Endoplasmic reticulum** | `SL-0095` | `GO:0005783` (*endoplasmic reticulum*) | Equivalência direta. |
+| **Lysosome/Vacuole** | `SL-0158` + `SL-0272` | `GO:0005764` (*lysosome*) + `GO:0005773` (*vacuole*) | Classe composta: exige a união dos dois termos no GO-CC. |
+| **Golgi apparatus** | `SL-0132` | `GO:0005794` (*Golgi apparatus*) | Equivalência direta. |
+| **Peroxisome** | `SL-0204` | `GO:0005777` (*peroxisome*) | Equivalência direta. |
+| **Membrane** *(flag)* | `SL-0162` | `GO:0016020` (*membrane*) | Equivalência direta para associação genérica à membrana. |
+| **Transmembrane** *(2.1)* | Keyword `KW-0812` | *Sem equivalente fino ativo* (`GO:0016020`) | Os antigos `GO:0016021` (*integral component of membrane*) e `GO:0089717` foram mesclados/substituídos por `GO:0016020`. |
+| **Peripheral** *(2.1)* | `SL-9903` | `GO:0019898` (*extrinsic component of membrane*) / `GO:0016020` | Cobertura parcial e em desuso progressivo no GO-CC. |
+| **Lipid-anchored** *(2.1)* | `SL-9901` / `SL-9902` | *Sem equivalente único* (`GO:0016020`) | No GO-CC não há um termo único que capture todos os âncoras lipídicos de forma limpa. |
+| **Soluble** *(2.1)* | *Ausência de anotação de membrana* | *Sem termo equivalente* | Definido por negação no DeepLoc (não há termo positivo correspondente em GO-CC). |
+
+### Recursos prontos para construir ou validar o mapeamento
+
+* **`uniprotkb_sl2go` (EBI / Gene Ontology):** Arquivo oficial de tradução entre todos os códigos `UniProtKB-SubCell:SL-xxxx` e seus termos GO-CC (`[http://current.geneontology.org/ontology/external2go/uniprotkb_sl2go](http://current.geneontology.org/ontology/external2go/uniprotkb_sl2go)`). É a própria tabela que o pipeline GOA (`GO_REF:0000044`) usa para gerar anotações `IEA` de GO-CC a partir do UniProt.
+* **Tabela Suplementar S2 do DeepLoc 2.0 + `subcell.txt`:** O artigo do DeepLoc 2.0 lista exatamente quais sublocalizações do `subcell.txt` (do UniProt) foram agregadas em cada uma das 10 classes. Cruzando essa lista com o `uniprotkb_sl2go`, você recupera todos os termos GO-CC específicos (filhos) correspondentes a cada classe.
+
+### Pontos críticos ao comparar ou converter entre os dois
+
+1. **Vazamento semântico em `Cytoplasm` (`GO:0005737`):** Pela hierarquia do GO-CC, organelas como mitocôndria, RE e Golgi são partes do citoplasma. Se você propagar anotações GO-CC até a raiz, quase toda proteína de organela citoplasmática receberá `GO:0005737`, o que diverge da classe *Cytoplasm* do DeepLoc (que isola citosol e citoesqueleto).
+2. **Perda de granularidade em topologia de membrana:** Como o Gene Ontology consolidou termos de topologia (como `GO:0016021`) em `GO:0016020` (*membrane*), os 10 compartimentos do DeepLoc mapeiam bem para GO-CC, mas as 4 classes de associação à membrana do DeepLoc 2.1 não têm correspondência limpa no GO-CC atual.
+3. **Circularidade de evidências (`IEA`):** Grande parte das anotações GO-CC no UniProt provém exatamente de `GO_REF:0000044` (tradução automática de `SL-xxxx`). Se a intenção for usar o DeepLoc como benchmark externo para um classificador de GO-CC, vale filtrar anotações `IEA` derivadas de `GO_REF:0000044` para evitar vazamento entre fontes.
+
+#### Etapa Preparatória: Ponte Semântica e Calibração
+
+1. **Resolução `Classe DeepLoc -> SL-xxxx -> GO-CC`:**
+* Construir tabela auditável ligando cada coluna de saída do modelo `DEEPLOC` ao(s) respectivo(s) `SL-xxxx` e termo(s) `GO-CC`.
+* **Casos 1:N (ex.: *Lysosome/Vacuole*):** decidir explicitamente entre mapear para o ancestral comum mais específico em `CC` (mais seguro contra falsos positivos) ou distribuir para ambos os filhos com peso reduzido.
+* **Casos N:1:** quando múltiplas classes DeepLoc apontam para o mesmo `GO-CC`, agregar via `max` (união *fuzzy*) ou `1 - prod(1 - p)` (união probabilística independente).
+
+
+2. **Alinhamento de Escala (Calibração):**
+* Comparar a distribuição das probabilidades de $P_{\text{DL}}$ com $P_{\text{CC}}^{(1)}$ nos nós mapeados (média, mediana, quantis). Como `DEEPLOC` possui número reduzido de classes densas e `GO-CC` é esparso/multi-label, um desajuste de escala pode dominar o *blend*. Testar: (i) probabilidades brutas do DeepLoc, e (ii) calibração simples por temperatura ou regressão isotônica ajustada em OOF.
+
+
+
+#### Modos de Integração no Grafo GO-CC (Nós Virtuais)
+
+Cada classe DeepLoc $D_j$ é tratada como um **nó auxiliar externo** conectado ao termo `GO-CC` correspondente $C_i$ por uma aresta ponderada $D_j \xrightarrow{w_{\text{dl}}} C_i$:
+
+* **Modo `dl_boost_up` (Reforço *Bottom-Up* Seguro):**
+Apenas eleva termos `CC` suportados pelo DeepLoc, sem penalizar ausências:
+
+$$P_{\text{CC}}^{(2)}(C) = \max\!\left(P_{\text{CC}}^{(1)}(C),\; \max_{D \to C}\bigl(w_{\text{dl}} \cdot P_{\text{DL}}(D)\bigr)\right)$$
+
+
+
+Seguido de `max_up` (ou `pure_minmax_triple`) sobre `is_a`/`part_of` em `CC` para propagar o reforço aos ancestrais.
+* **Modo `dl_blend_reprop` (*Blend* nos Nós-Âncora + Re-Propagação):**
+Mistura linearmente $P_{\text{CC}}^{(1)}$ e $P_{\text{DL}}$ apenas nos nós `CC` com mapeamento direto e, em seguida, re-executa `pure_minmax_triple` em `CC`:
+
+$$P_{\text{CC}}^{\text{anchor}}(C) = (1 - \lambda_{\text{dl}})\,P_{\text{CC}}^{(1)}(C) + \lambda_{\text{dl}}\,P_{\text{DL}}(D)$$
+
+
+
+*(Vantagem: permite tanto reforçar compartimentos prováveis quanto reduzir compartimentos improváveis de forma proporcional a $\lambda_{\text{dl}}$.)*
+* **Modo `dl_bidir_cap` (Reforço + Poda *Top-Down* por Exclusão Compartimental):**
+Usa $P_{\text{DL}}(D)$ tanto para reforço *bottom-up* ($w_{\text{dl}}^{\text{up}}$) quanto como teto *top-down* relaxado ($c_{\text{down}} = 1 - w_{\text{dl}}^{\text{down}}(1 - P_{\text{DL}}(D))$) sobre toda a subárvore de `CC` abaixo de $C$, suprimindo falsos positivos em compartimentos descartados pelo DeepLoc (ex.: suprimir termos mitocondriais quando $P_{\text{DL}}(\text{Mito}) \approx 0$).
+* **Varredura de Pesos para HP4:** testar $w_{\text{dl}},\, \lambda_{\text{dl}} \in \{0{,}05,\, 0{,}10,\, 0{,}25,\, 0{,}50,\, 0{,}75,\, 0{,}90,\, 1{,}00\}$.
+
+#### Sinergia Combinada: HP1 + HP2 + HP4 (Efeito Cascata `DeepLoc -> CC <-> BP/MF`)
+
+Após validar individualmente HP1, HP2 e HP4, executar o experimento integrativo completo:
+
+1. Ancorar `CC` com DeepLoc (**HP4** $\rightarrow$ $P_{\text{CC}}^{\text{dl}}$);
+2. Aplicar regularização multi-relacional ponderada sobre o grafo `go.obo` completo (**HP1 + HP2**), permitindo que a localização mais precisa em `CC` ajude a regularizar termos de `BP` e `MF` ligados por `occurs_in` (via teto relaxado *top-down* ou *blend*);
+3. Executar re-projeção final intra-ontologia (**Estágio 3**) e comparar `AllGO_Mean`, `MF`, `BP` e `CC`.
+
+---
+
+### 6.5. Matriz Consolidada de Experimentos (Catálogo Canônico — Estágio 2)
+
+| ID Canônico | Hipótese | Grafo / Relações | Perfis de Peso / Parâmetros | Operador & Direção | Estágio 3 (TPR) |
+| --- | --- | --- | --- | --- | --- |
+| `s1_baseline` | Controle | `go-basic` (`is_a`, `part_of`) | $w = 1{,}0$ | `pure_minmax_triple` | — |
+| `hp1_cross_core` | HP1 | `go.obo` (`is_a`, `part_of` inter-aspecto) | $w = 1{,}0$ | `pure_minmax_triple` (direto e Estágio 2) | Opcional |
+| `hp1_occurs_unif` | HP1 | `go.obo` + `occurs_in` | `W_uniform` ($1{,}0$), $\gamma \in \{0{,}1,\, 0{,}25,\, 0{,}5,\, 1{,}0\}$ | `max_up` e bidirecional | Sim / Não |
+| `hp2_ablation_fam` | HP2 | `go.obo` (1 família adicional por vez) | $w_f \in \{0{,}10..1{,}00\}$, $\gamma \in \{0{,}10,\, 0{,}25,\, 0{,}50,\, 1{,}00\}$ | `weighted_max_up` (1-salto vs. cascata) | Sim / Não |
+| `hp2_weight_grid` | HP2 | `go.obo` (todas as válidas, sem `has_part`) | `W_uniform`, `W_compressed_05`, `W_wide`, `W_conservative` | `weighted_max_up` + `weighted_min_down` assimétrico | Sim / Não |
+| `hp2_oof_opt` | HP2 | `go.obo` (famílias com ganho em `hp2_ablation_fam`) | `W_opt` otimizado em OOF | Melhor operador de `hp2_weight_grid` | Sim / Não |
+| `hp4_dl_boost` | HP4 | `go-basic` (CC) + `uniprotkb_sl2go` | $w_{\text{dl}} \in \{0{,}10..1{,}00\}$ | `dl_boost_up` | Sim |
+| `hp4_dl_blend` | HP4 | `go-basic` (CC) + `uniprotkb_sl2go` | $\lambda_{\text{dl}} \in \{0{,}05..0{,}75\}$ (com e sem calibração) | `dl_blend_reprop` | Sim |
+| `hp4_dl_bidir` | HP4 | `go-basic` (CC) + `uniprotkb_sl2go` | $(w_{\text{dl}}^{\text{up}}, w_{\text{dl}}^{\text{down}})$ em grid | `dl_bidir_cap` | Sim |
+| `hp123_full_integ` | HP1+2+3 | `go.obo` + `uniprotkb_sl2go` | Melhores configs de HP2 + HP4 | Cascata `DeepLoc -> CC -> go.obo -> Estágio 3` | Sim |
+
+---
+
+### 6.6. Critérios de Decisão e Salvaguardas Experimentais
+
+1. **Métrica Primária e Estratificação:** Um experimento só é aceito se superar o *baseline* `pure_minmax_triple` (`AllGO_Mean = 59,566`) sem degradar severamente nenhuma subontologia isolada (`MF_all`, `BP_all`, `CC_all`) nem colapsar a cauda de termos raros (`AllGO_all` vs. `AllGO_min50` / `AllGO_min70`).
+2. **Controle de Violação Topológica (`GO_TPR_Viol_Pct`):** Registrar a taxa de violação da *True Path Rule* (avaliada estritamente sobre `is_a` + `part_of` intra-ontologia) antes e depois do Estágio 3, garantindo que eventuais ganhos de `F-max` não venham acompanhados de degradação estrutural severa.
+3. **Prevenção de Vazamento na Escolha de Pesos:** Qualquer ajuste fino de pesos relacionais (`W_opt`), fator $\gamma$ ou calibração do DeepLoc deve ser selecionado exclusivamente por validação cruzada (*Out-of-Fold*), reservando o conjunto de teste apenas para a avaliação final comparativa das configurações congeladas.
+4. **Registro de Impacto por Subontologia:** Para HP1 e HP2, acompanhar explicitamente se ganhos em `CC` (via `occurs_in`) ou `BP` (via `MF part_of BP` / `regulates`) compensam eventuais perdas de precisão na ontologia de origem.

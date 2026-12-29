@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
+import gc
 import hashlib
 import json
 import math
@@ -852,11 +853,30 @@ def evaluate_single_method(
     job_keys = list(_FORK_EVAL_JOBS.keys())
     if n_workers > 1 and len(job_keys) > 1 and hasattr(os, "fork"):
         ctx = multiprocessing.get_context("fork")
-        with ProcessPoolExecutor(max_workers=min(n_workers, len(job_keys)), mp_context=ctx) as ex:
-            futs = [ex.submit(_run_fork_eval_job, jk) for jk in job_keys]
-            for fut in as_completed(futs):
-                jk, m_res = fut.result()
+        # Matrices with >= 2,000 columns allocate ~35-85 GB each during 120-threshold float64
+        # broadcasting in `custom_statistics.py`. Run smaller subsets first with bounded concurrency
+        # (<= 4 workers), then run each >= 2,000-column matrix in its own single forked subprocess
+        # so the OS reclaims 100% of peak memory after each large evaluation.
+        heavy_keys = [jk for jk in job_keys if len(_FORK_EVAL_JOBS[jk][1]) >= 2000]
+        light_keys = [jk for jk in job_keys if jk not in heavy_keys]
+
+        if light_keys:
+            light_workers = min(4, n_workers, len(light_keys))
+            with ProcessPoolExecutor(max_workers=light_workers, mp_context=ctx) as ex:
+                futs = [ex.submit(_run_fork_eval_job, jk) for jk in light_keys]
+                for fut in as_completed(futs):
+                    jk, m_res = fut.result()
+                    eval_results[jk] = m_res
+            for jk in light_keys:
+                _FORK_EVAL_JOBS.pop(jk, None)
+            gc.collect()
+
+        for jk in heavy_keys:
+            with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as ex:
+                _, m_res = ex.submit(_run_fork_eval_job, jk).result()
                 eval_results[jk] = m_res
+            _FORK_EVAL_JOBS.pop(jk, None)
+            gc.collect()
     else:
         for jk in job_keys:
             _, m_res = _run_fork_eval_job(jk)
@@ -1049,6 +1069,18 @@ def write_benchmark_tables_from_method_dir(
     tmp_md = md_path.with_suffix(".md.tmp")
     tmp_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     tmp_md.replace(md_path)
+
+    # Also mirror the Markdown report into `outputs/reports/`
+    try:
+        reports_dir = PROJECT_ROOT / "outputs" / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        rep_path = reports_dir / f"{dest_dir.name}_hierarchical_regularization.md"
+        tmp_rep = rep_path.with_suffix(".md.tmp")
+        tmp_rep.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        tmp_rep.replace(rep_path)
+    except Exception:
+        pass
+
     return len(sorted_rows), tsv_path, md_path, json_path
 
 
@@ -1122,6 +1154,20 @@ def _squeue_active_jobs(job_ids: list[str]) -> dict[str, str]:
         if len(parts) >= 2:
             active[parts[0]] = parts[1]
     return active
+
+
+def _squeue_user_jobs_by_name() -> dict[str, str]:
+    user = os.environ.get("USER") or ""
+    cmd = ["squeue", "-h", "-o", "%i %j"]
+    if user:
+        cmd[1:1] = ["-u", user]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    by_name: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
+            by_name[parts[1].strip()] = parts[0].strip()
+    return by_name
 
 
 def run_slurm_parallel_orchestrator(
@@ -1223,11 +1269,10 @@ def run_slurm_parallel_orchestrator(
         f"\n=== [Orchestrator] Step 2/3: Submitting {len(methods) - len(already_done)} parallel Slurm method job(s) "
         f"(already done: {len(already_done)}) ==="
     )
-    for m in methods:
-        if m in already_done:
-            print(f"  [skip] {m} already completed for cache {cache_sig}")
-            continue
-        short_m = m[:12]
+    live_by_name = _squeue_user_jobs_by_name()
+
+    def _submit_one_method(m_name: str) -> str:
+        short_m = m_name[:12]
         sub_cmd = [
             sys.executable,
             "-u",
@@ -1245,7 +1290,7 @@ def run_slurm_parallel_orchestrator(
             "-u",
             str(eval_script),
             "--worker-method",
-            m,
+            m_name,
             "--out-dir",
             str(dest_dir),
             "--methods",
@@ -1255,20 +1300,38 @@ def run_slurm_parallel_orchestrator(
         if res.returncode != 0:
             print(res.stdout)
             print(res.stderr, file=sys.stderr)
-            raise RuntimeError(f"Failed to submit worker job for method '{m}'")
+            raise RuntimeError(f"Failed to submit worker job for method '{m_name}'")
         match = re.search(r"Submitted batch job\s+(\d+)", res.stdout)
         if not match:
             print(res.stdout)
-            raise RuntimeError(f"Could not parse Slurm Job ID for method '{m}'")
+            raise RuntimeError(f"Could not parse Slurm Job ID for method '{m_name}'")
         jid = match.group(1)
-        submitted[m] = jid
         part_m = re.search(r"Selected least-used CPU partition:\s+'([^']+)'", res.stdout)
         part_str = part_m.group(1) if part_m else "?"
-        print(f"  [submitted] {m:<23} -> Slurm job {jid} (partition={part_str}, cpus={worker_cpus}, time={worker_time})")
+        print(
+            f"  [submitted] {m_name:<23} -> Slurm job {jid} "
+            f"(partition={part_str}, cpus={worker_cpus}, mem={worker_mem}, time={worker_time})"
+        )
+        return jid
+
+    adopted_legacy: set[str] = set()
+    for m in methods:
+        if m in already_done:
+            print(f"  [skip] {m} already completed for cache {cache_sig}")
+            continue
+        jname = f"pprism_hr_{m[:12]}"
+        if jname in live_by_name:
+            jid = live_by_name[jname]
+            submitted[m] = jid
+            adopted_legacy.add(m)
+            print(f"  [adopted ] {m:<23} -> existing running Slurm job {jid}")
+            continue
+        submitted[m] = _submit_one_method(m)
 
     # Step 3: Poll until all methods finish; update partial tables as EACH method completes!
     print(f"\n=== [Orchestrator] Step 3/3: Monitoring {len(submitted)} parallel Slurm job(s) (poll={poll_sec}s) ===")
     seen_done = set(already_done)
+    retried_once: set[str] = set()
     if seen_done:
         write_benchmark_tables_from_method_dir(dest_dir, manifest, methods, is_complete=len(seen_done) == len(methods))
 
@@ -1305,6 +1368,24 @@ def run_slurm_parallel_orchestrator(
                 return tsv_p, md_p, json_p
 
         active_squeue = _squeue_active_jobs(list(submitted.values()))
+        # If an adopted pre-existing job exited without writing results (e.g. OOM on older limits), retry once
+        for m, jid in list(submitted.items()):
+            if m in seen_done or jid in active_squeue:
+                continue
+            mp = method_dir / f"{m}.json"
+            has_valid = False
+            if mp.is_file():
+                try:
+                    has_valid = json.loads(mp.read_text(encoding="utf-8")).get("cache_signature") == cache_sig
+                except Exception:
+                    has_valid = False
+            if not has_valid and m in adopted_legacy and m not in retried_once:
+                retried_once.add(m)
+                print(f"  [retry] Adopted job {jid} for '{m}' exited without results; resubmitting with updated limits ...")
+                new_jid = _submit_one_method(m)
+                submitted[m] = new_jid
+                active_squeue[new_jid] = "PENDING"
+
         if not active_squeue:
             # Give filesystem 2s to settle and check once more
             time.sleep(2)
@@ -1410,9 +1491,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--prepare-only", action="store_true", help="Internal Stage 1: build unified preds + ancestor cache only.")
     parser.add_argument("--worker-method", type=str, default=None, help="Internal Stage 2: evaluate a single method from prepared cache.")
-    parser.add_argument("--worker-cpus", type=int, default=12)
-    parser.add_argument("--worker-mem", type=str, default="40G")
-    parser.add_argument("--worker-time", type=str, default="00:45:00")
+    parser.add_argument("--worker-cpus", type=int, default=8)
+    parser.add_argument("--worker-mem", type=str, default="160G")
+    parser.add_argument("--worker-time", type=str, default="01:30:00")
     parser.add_argument("--poll-sec", type=int, default=20)
     return parser.parse_args()
 

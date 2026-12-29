@@ -181,6 +181,30 @@ def get_squeue_jobs(user: str) -> dict[str, dict[str, str]] | None:
         return None
 
 
+def get_usable_partition_nodes(partition: str) -> list[str]:
+    """Return unique node names in `partition` currently in `idle`, `mix`, or `alloc` states."""
+    try:
+        res = subprocess.run(
+            ["sinfo", "-p", partition, "-N", "-h", "-o", "%N|%t"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+        return []
+    nodes: list[str] = []
+    for raw in res.stdout.splitlines():
+        parts = [p.strip() for p in raw.strip().split("|")]
+        if len(parts) < 2 or not parts[0]:
+            continue
+        node_name, st_low = parts[0], parts[1].lower()
+        if any(tok in st_low for tok in ("idle", "mix", "alloc")) and node_name not in nodes:
+            nodes.append(node_name)
+    return nodes
+
+
 def read_bad_nodes_records(exp_dir: Path) -> list[dict]:
     """Read structured fast-fail GPU node records written by `phase1_ontology_worker.slurm`."""
     jsonl_path = exp_dir / "bad_nodes.jsonl"
@@ -535,6 +559,18 @@ def run_orchestrator_loop(
 
         bad_records = read_bad_nodes_records(exp_dir)
         bad_job_ids = {str(r.get("job_id")) for r in bad_records if r.get("job_id")}
+        bad_node_by_job_id = {
+            str(r.get("job_id")): str(r.get("node")).strip()
+            for r in bad_records
+            if r.get("job_id") and r.get("node")
+        }
+        last_bad_node_by_task: dict[str, str] = {}
+        for r in bad_records:
+            r_task = str(r.get("task", "")).strip().upper()
+            r_node = str(r.get("node", "")).strip()
+            if r_task and r_node:
+                last_bad_node_by_task[r_task] = r_node
+        usable_part_nodes = [] if cfg.dry_run else get_usable_partition_nodes(cfg.partition)
         excluded_nodes = (
             select_excluded_nodes(
                 exp_dir,
@@ -679,14 +715,41 @@ def run_orchestrator_loop(
             for t in tasks_to_submit:
                 st = states[t]
                 prog = progress_map[t]
+                task_excluded = list(excluded_nodes)
+                bounce_note = ""
+                if not task_excluded and len(usable_part_nodes) >= 2:
+                    candidate_bad: str | None = None
+                    if st.fast_fail_streak > 0 and st.fast_fail_streak % 2 == 1:
+                        candidate_bad = bad_node_by_job_id.get(st.last_job_id or "")
+                    elif st.total_submissions == 0:
+                        candidate_bad = last_bad_node_by_task.get(t.upper())
+                    if (
+                        candidate_bad
+                        and candidate_bad in usable_part_nodes
+                        and any(n != candidate_bad for n in usable_part_nodes)
+                    ):
+                        task_excluded = [candidate_bad]
+                        bounce_note = f" [bounce --exclude={candidate_bad}]"
+
                 cmd = build_sbatch_command(
                     exp_dir=exp_dir,
                     task=t,
                     job_name=st.job_name,
                     cfg=cfg,
-                    exclude_nodes=excluded_nodes,
+                    exclude_nodes=task_excluded,
                 )
                 ok, job_id, msg = submit_slurm_job(cmd, dry_run=cfg.dry_run)
+                if not ok and task_excluded and not excluded_nodes:
+                    # Fallback without single-node bounce if Slurm rejected --exclude
+                    bounce_note = ""
+                    cmd = build_sbatch_command(
+                        exp_dir=exp_dir,
+                        task=t,
+                        job_name=st.job_name,
+                        cfg=cfg,
+                        exclude_nodes=excluded_nodes,
+                    )
+                    ok, job_id, msg = submit_slurm_job(cmd, dry_run=cfg.dry_run)
                 if ok:
                     st.last_job_id = job_id
                     st.last_submit_ts = time.time()
@@ -694,7 +757,7 @@ def run_orchestrator_loop(
                     st.next_eligible_submit_ts = 0.0
                     st.normal_eligible_submit_ts = 0.0
                     st.total_submissions += 1
-                    print(f"    ↳ 🚀 Submetido {t:<8} ({st.job_name}) -> {msg}", flush=True)
+                    print(f"    ↳ 🚀 Submetido {t:<8} ({st.job_name}){bounce_note} -> {msg}", flush=True)
                 else:
                     # Back off briefly if sbatch itself rejected the submission (e.g. QOS/queue limit)
                     st.next_eligible_submit_ts = time.time() + max(60, cfg.retry_cooldown_sec)

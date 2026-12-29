@@ -1391,6 +1391,27 @@ def run_phase2_experiment(
                             min_positives=min_eval_positives,
                             normalize_go=False,
                         )
+                        try:
+                            from proteo_prism.per_term_evaluation import compute_cluster_class_test_scores
+
+                            class_test_scores_raw = compute_cluster_class_test_scores(
+                                y_test_pred=ensemble_test_pred,
+                                labels=target_labels,
+                                y_test_cwa=y_test_cwa,
+                                y_test_owa=y_test_owa,
+                                cluster_test_metrics=test_ensemble_raw_metrics,
+                                task_name=base_ont,
+                                cluster_id=cid,
+                                is_deeploc=is_deeploc,
+                                min_positives=min_eval_positives,
+                                val_preds_parquet=preds_dir / f"{cid}_val_preds.parquet",
+                                target_dir=t_dir,
+                                cluster_oof_metrics=oof_metrics,
+                                weights=weights,
+                            )
+                        except Exception as exc_cls:
+                            print(f"  [warn] Per-class test scoring skipped for {cid}: {exc_cls}")
+                            class_test_scores_raw = []
 
                         cv_mean, cv_std = _aggregate_fold_metrics(cv_folds_records)
                         oof_ov = oof_metrics.get("Overall Score")
@@ -1431,6 +1452,7 @@ def run_phase2_experiment(
                             "oof_validation_combined": oof_metrics,
                             "test_ensemble": test_ensemble_raw_metrics,
                             "test_ensemble_raw": test_ensemble_raw_metrics,
+                            "class_test_scores_raw": class_test_scores_raw,
                             "test_score_mode": "raw",
                             "cv_folds_mean": cv_mean,
                             "cv_folds_std": cv_std,

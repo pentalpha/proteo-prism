@@ -155,6 +155,80 @@ def download_swissprot_fasta(
     return out_path
 
 
+DEFAULT_PHYSIC_BINS_JSON = (
+    Path(__file__).resolve().parents[2] / "data" / "refs" / "physic_features_bins.json"
+)
+
+
+def _apply_frozen_bin_edges(
+    raw_mat: np.ndarray,
+    block_meta: dict[str, Any],
+) -> np.ndarray:
+    """
+    Apply frozen quantile `bin_edges` from `physic_features_bins.json` to raw features,
+    producing zero-centered ordinal float32 bins identical to `KBinsDiscretizer.transform`.
+    """
+    features: list[str] = list(block_meta["features"])
+    n_bins = int(block_meta["n_bins"])
+    half = (n_bins - 1) / 2.0
+    out = np.empty((raw_mat.shape[0], len(features)), dtype=np.float32)
+    bin_edges_map: dict[str, list[float]] = block_meta["bin_edges"]
+    for j, fname in enumerate(features):
+        edges = np.asarray(bin_edges_map[fname], dtype=np.float64)
+        out[:, j] = np.searchsorted(edges[1:-1], raw_mat[:, j], side="right") - half
+    return out
+
+
+def encode_physic_features_from_sequences(
+    id_seq_records: list[tuple[str, str]],
+    bins_json_path: Path | str = DEFAULT_PHYSIC_BINS_JSON,
+    out_parquet_path: Path | str | None = None,
+) -> dict[str, np.ndarray]:
+    """
+    Compute full-length (UNTRUNCATED) `physic_core6_5bins` and `physic_core8_4bins`
+    vectors for `(protein_id, full_seq)` records using frozen training quantile bin edges.
+    """
+    bins_p = Path(bins_json_path)
+    if not bins_p.is_file():
+        alt_p = Path(__file__).resolve().parents[2] / "data" / "pddb2" / "emb.physic_features_bins.json"
+        if alt_p.is_file():
+            bins_p = alt_p
+        else:
+            raise FileNotFoundError(f"Missing physicochemical bin-edges JSON: {bins_p}")
+
+    bins_meta = json.loads(bins_p.read_text(encoding="utf-8"))
+    ids = [pid for pid, _ in id_seq_records]
+    raw_core8 = np.empty((len(id_seq_records), len(CORE8_FEATURES)), dtype=np.float64)
+    for i, (_, full_seq) in enumerate(id_seq_records):
+        raw_core8[i] = extract_core8_raw(full_seq)
+
+    vec_core6 = _apply_frozen_bin_edges(raw_core8[:, :6], bins_meta["physic_core6_5bins"])
+    vec_core8 = _apply_frozen_bin_edges(raw_core8, bins_meta["physic_core8_4bins"])
+
+    if out_parquet_path is not None:
+        out_p = Path(out_parquet_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        df = pl.DataFrame(
+            {
+                "id": pl.Series("id", ids, dtype=pl.String),
+                "physic_core6_5bins": pl.Series(
+                    "physic_core6_5bins", vec_core6, dtype=pl.Array(pl.Float32, 6)
+                ),
+                "physic_core8_4bins": pl.Series(
+                    "physic_core8_4bins", vec_core8, dtype=pl.Array(pl.Float32, 8)
+                ),
+            }
+        )
+        tmp_p = out_p.parent / f".{out_p.name}.{os.getpid()}.tmp"
+        df.write_parquet(tmp_p)
+        os.replace(tmp_p, out_p)
+
+    return {
+        "physic_core6_5bins": vec_core6,
+        "physic_core8_4bins": vec_core8,
+    }
+
+
 def _apply_centered_discretizer(
     raw_mat: np.ndarray,
     disc: KBinsDiscretizer,

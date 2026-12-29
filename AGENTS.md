@@ -87,6 +87,43 @@ Multilabel training and inference with thousands of different classes has huge m
 
 - PyBoost: library for training multilabel Gradient Boosting Decision Trees using GPU (knowledgebase/py-boost);
 
+#### Model Release
+
+A model release should be an auto-encapsulated directory containing everything required for running Proteo Prism. Contents of a model release:
+- Python environment definition (conda and pip)
+- Python code and other files (config jsons, etc) mandatory for inference. Not include training / analysis code;
+- Copy of autoencoder models;
+- Copy of the PLM encoder;
+- Collection of ONNX proteo-prism prediction models;
+- Small input examples;
+- Central script: bin/predict.py;
+- copies the README for instructions;
+
+Release lines:
+- Proteo Prism Base: Uses ESM2 150 for fast prediction on limited hardware;
+- Proteo Prism Large: Uses Ankh2-Large for state of the art prediction quality;
+
+#### Output Formats
+
+##### TSV
+
+Can be filtered by minimum Overall Score;
+
+- Col 1: Protein ID (`protein_id`);
+- Col 2: Normalized prediction score (`prediction_score`);
+- Col 3: Task name (`task`: `MF`, `BP`, `CC`, `DEEPLOC`);
+- Col 4: GO or DeepLoc code (`class_code`);
+- Col 5: GO full name (`class_name`);
+- Col 6: Overall Score of predicted class (`class_overall_score`);
+- Cols 7 and 8: OWA and CWA scores of predicted class (`class_owa_score`, `class_cwa_score`);
+
+Class-specific test score rules (applies everywhere class-specific test scores are needed):
+- Never compute `Overall Score` from CWA alone (`Overall Score` must always combine both OWA and CWA: `0.5 * (OWA Score + CWA Score)`).
+- **OWA stats**: use the cluster's Test OWA metrics as default placeholders; if the individual class in the cluster can have its own Test OWA metrics calculated, replace the placeholder with the class's individual Test OWA metrics.
+- **CWA stats**: use the class's individual Test CWA metrics.
+- **Validation OOF fallback**: use Validation OOF metrics only when the class is not sufficiently represented on the Test set, following the same cluster-placeholder fallback rule (prefer cluster metrics over missing/`NA` metrics).
+
+
 <!-- ai-memory:start -->
 ## Long-term memory (ai-memory)
 

@@ -867,7 +867,7 @@ def rebuild_optimization_trials_tables(
     if not rows:
         return tsv_path, csv_path, pq_path, 0
 
-    df = pl.DataFrame(rows)
+    df = pl.DataFrame(rows, infer_schema_length=None, strict=False)
     tmp_tsv = unique_tmp_path(tsv_path, suffix_ext=".tsv")
     df.write_csv(tmp_tsv, separator="\t")
     os.replace(tmp_tsv, tsv_path)
@@ -1260,6 +1260,317 @@ def compute_or_load_r3_test_normalized_cluster_metrics(
     return result_by_cid
 
 
+def compute_or_load_r3_test_normalized_class_scores(
+    exp_dir: Path,
+    exp_cfg: dict[str, Any],
+    planned_tasks: list[str],
+    r3_planned_by_task: dict[str, list[str]],
+    cluster_coords: dict[str, dict[str, Any]],
+    r3_test_metrics_by_cid: dict[str, dict[str, Any]],
+) -> dict[str, list[float]]:
+    """
+    Compute and persist the first-class experiment artifact `<exp_dir>/class_test_scores.tsv`
+    (with metadata `<exp_dir>/class_test_scores_meta.json`) containing per-class Test scores
+    (`class_code`, `task`, `cluster_id`, `class_overall_score`, `class_owa_score`,
+    `class_cwa_score`) for every completed Round 3 cluster across `MF`, `BP`, `CC` (after
+    ontology-wide `max_up` propagation) and `DEEPLOC` (15 individual classes with `in_deeploc`
+    row filtering), strictly following the canonical `AGENTS.md` cluster-placeholder rule.
+
+    Reuses already-computed tasks from `<exp_dir>/class_test_scores.tsv` whenever the task's
+    completed Round 3 cluster list has not changed. Returns `{cluster_id: [overall_pct, ...]}`.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import polars as pl
+    from proteo_prism.hierarchical_regularization import (
+        apply_hierarchical_method,
+        build_ontology_dag_index,
+    )
+    from proteo_prism.optimization_utils import evaluate_predictions_filtered
+    from proteo_prism.per_term_evaluation import compute_cluster_class_test_scores
+    from proteo_prism.prepared_datasets import load_semi_ready_go_targets
+
+    exp_dir = Path(exp_dir)
+    result_by_cid: dict[str, list[float]] = {}
+
+    cand_roots: list[Path] = [Path(__file__).resolve().parents[2]]
+    if len(exp_dir.parents) >= 3:
+        cand_roots.insert(0, exp_dir.parents[2])
+    obo_path: Path | None = None
+    prep_root: Path | None = None
+    for r_cand in cand_roots:
+        if obo_path is None and (r_cand / "data" / "go-basic.obo").is_file():
+            obo_path = r_cand / "data" / "go-basic.obo"
+        if prep_root is None and (r_cand / "outputs" / "prepared_targets").is_dir():
+            prep_root = r_cand / "outputs" / "prepared_targets"
+
+    split_name = str(exp_cfg.get("split_name") or "")
+    clustering_name = str(exp_cfg.get("clustering_name") or "")
+    min_eval_pos = int(exp_cfg.get("min_eval_positives", 5) or 5)
+
+    def _fill_fallback_for_missing() -> dict[str, list[float]]:
+        for t_u in planned_tasks:
+            for cid in r3_planned_by_task.get(t_u, []):
+                if cid in result_by_cid:
+                    continue
+                m_info = r3_test_metrics_by_cid.get(cid)
+                if m_info is not None and m_info.get("overall_pct") is not None:
+                    n_c = int((cluster_coords.get(cid) or {}).get("n_terms") or (15 if t_u == "DEEPLOC" else 1))
+                    result_by_cid[cid] = [round(float(m_info["overall_pct"]), 4)] * max(1, n_c)
+        return result_by_cid
+
+    if obo_path is None or prep_root is None or not split_name or not clustering_name:
+        return _fill_fallback_for_missing()
+
+    go_targets_base = prep_root / split_name / clustering_name
+    dl_targets_dir = prep_root / split_name / "deeploc"
+    preds_dir = exp_dir / "predictions"
+    val_dir = exp_dir / "validation_metrics"
+    scores_tsv_path = exp_dir / "class_test_scores.tsv"
+    scores_meta_path = exp_dir / "class_test_scores_meta.json"
+
+    existing_rows_by_task: dict[str, list[dict[str, Any]]] = {}
+    existing_completed_by_task: dict[str, list[str]] = {}
+    if scores_tsv_path.is_file() and scores_meta_path.is_file():
+        try:
+            meta_raw = json.loads(scores_meta_path.read_text(encoding="utf-8"))
+            if meta_raw.get("method") == "max_up" and isinstance(meta_raw.get("completed_cids_by_task"), dict):
+                existing_completed_by_task = {
+                    str(k).upper(): [str(c) for c in v]
+                    for k, v in meta_raw["completed_cids_by_task"].items()
+                }
+                df_ex = pl.read_csv(scores_tsv_path, separator="\t")
+                for row in df_ex.iter_rows(named=True):
+                    t_k = str(row["task"]).upper()
+                    existing_rows_by_task.setdefault(t_k, []).append(row)
+        except Exception:
+            existing_rows_by_task = {}
+            existing_completed_by_task = {}
+
+    def _extract_mat(df_in: pl.DataFrame, col_name: str) -> np.ndarray:
+        s_col = df_in[col_name]
+        if isinstance(s_col.dtype, pl.Array):
+            return np.ascontiguousarray(s_col.to_numpy(), dtype=np.float32)
+        return np.ascontiguousarray(np.stack(s_col.to_list()), dtype=np.float32)
+
+    def _load_summary_oof(cid_i: str) -> dict[str, Any]:
+        csum_p = val_dir / f"{cid_i}_cluster_summary.json"
+        if not csum_p.is_file():
+            return {}
+        try:
+            ts = json.loads(csum_p.read_text(encoding="utf-8")).get("task_stats") or {}
+            return dict(ts.get("validation_oof") or ts.get("oof_validation_combined") or {})
+        except Exception:
+            return {}
+
+    table_dirty = False
+    for t_u in planned_tasks:
+        if t_u == "DEEPLOC":
+            cid = "deeploc_all"
+            if not (
+                (val_dir / f"{cid}_cluster_summary.json").is_file()
+                and (preds_dir / f"{cid}_test_preds.parquet").is_file()
+                and (dl_targets_dir / "test_targets.parquet").is_file()
+            ):
+                continue
+            if existing_completed_by_task.get(t_u) == [cid] and existing_rows_by_task.get(t_u):
+                result_by_cid[cid] = [
+                    round(100.0 * float(r["class_overall_score"]), 4)
+                    for r in existing_rows_by_task[t_u]
+                    if str(r["cluster_id"]) == cid
+                ]
+                continue
+            try:
+                dl_meta_p = dl_targets_dir / "meta.json"
+                dl_terms = (
+                    [str(x) for x in json.loads(dl_meta_p.read_text(encoding="utf-8"))["terms"]]
+                    if dl_meta_p.is_file()
+                    else [f"deeploc_{i}" for i in range(15)]
+                )
+                df_te = pl.read_parquet(preds_dir / f"{cid}_test_preds.parquet", columns=["id", "ensemble_mean"])
+                te_ids = df_te["id"].to_list()
+                y_te = _extract_mat(df_te, "ensemble_mean")
+                _, y_cwa, y_owa, _ = load_semi_ready_go_targets(dl_targets_dir / "test_targets.parquet", expected_ids=te_ids)
+                in_dl = ~np.isnan(y_owa).all(axis=1)
+                dl_w = np.ones(len(dl_terms), dtype=np.float64)
+                cl_te = evaluate_predictions_filtered(
+                    y_pred=y_te[in_dl],
+                    labels=dl_terms,
+                    y_eval_cafa=y_cwa[in_dl],
+                    y_eval_owa=y_owa[in_dl],
+                    weights=dl_w,
+                    is_deeploc=True,
+                    min_positives=min_eval_pos,
+                    normalize_go=False,
+                )
+                dl_rows = compute_cluster_class_test_scores(
+                    y_test_pred=y_te,
+                    labels=dl_terms,
+                    y_test_cwa=y_cwa,
+                    y_test_owa=y_owa,
+                    cluster_test_metrics=cl_te,
+                    task_name="DEEPLOC",
+                    cluster_id=cid,
+                    is_deeploc=True,
+                    min_positives=min_eval_pos,
+                    val_preds_parquet=preds_dir / f"{cid}_val_preds.parquet",
+                    target_dir=dl_targets_dir,
+                    cluster_oof_metrics=_load_summary_oof(cid),
+                    weights=dl_w,
+                )
+                existing_rows_by_task[t_u] = dl_rows
+                existing_completed_by_task[t_u] = [cid]
+                result_by_cid[cid] = [round(100.0 * float(r["class_overall_score"]), 4) for r in dl_rows]
+                table_dirty = True
+            except Exception:
+                continue
+            continue
+
+        if t_u not in ("MF", "BP", "CC") or not go_targets_base.is_dir():
+            continue
+
+        ready_cids = sorted(
+            cid
+            for cid in r3_planned_by_task.get(t_u, [])
+            if (val_dir / f"{cid}_cluster_summary.json").is_file()
+            and (preds_dir / f"{cid}_test_preds.parquet").is_file()
+            and (go_targets_base / cid / "meta.json").is_file()
+            and (go_targets_base / cid / "test_targets.parquet").is_file()
+        )
+        if not ready_cids:
+            continue
+
+        if existing_completed_by_task.get(t_u) == ready_cids and existing_rows_by_task.get(t_u):
+            by_c: dict[str, list[float]] = {}
+            for r in existing_rows_by_task[t_u]:
+                by_c.setdefault(str(r["cluster_id"]), []).append(
+                    round(100.0 * float(r["class_overall_score"]), 4)
+                )
+            result_by_cid.update(by_c)
+            continue
+
+        try:
+            test_ids_ref: list[str] | None = None
+            pred_blocks: list[np.ndarray] = []
+            all_terms: list[str] = []
+            cluster_slices: list[tuple[str, int, int, list[str], np.ndarray]] = []
+            col_cursor = 0
+
+            for cid in ready_cids:
+                t_dir = go_targets_base / cid
+                meta = json.loads((t_dir / "meta.json").read_text(encoding="utf-8"))
+                terms_c = [str(x) for x in meta["terms"]]
+                weights_c = np.array(meta["weights"], dtype=np.float64)
+                df_te = pl.read_parquet(preds_dir / f"{cid}_test_preds.parquet", columns=["id", "ensemble_mean"])
+                te_ids = df_te["id"].to_list()
+                if test_ids_ref is None:
+                    test_ids_ref = te_ids
+                elif te_ids != test_ids_ref:
+                    raise ValueError(f"Test ID order mismatch in {cid}_test_preds.parquet")
+                pred_blocks.append(_extract_mat(df_te, "ensemble_mean"))
+                all_terms.extend(terms_c)
+                cluster_slices.append((cid, col_cursor, col_cursor + len(terms_c), terms_c, weights_c))
+                col_cursor += len(terms_c)
+
+            assert test_ids_ref is not None
+            y_concat = np.ascontiguousarray(np.concatenate(pred_blocks, axis=1), dtype=np.float32)
+            dag = build_ontology_dag_index(obo_path, t_u, all_terms)
+            y_maxup = apply_hierarchical_method(y_concat, "max_up", dag)
+
+            def _eval_cluster_classes(
+                item: tuple[str, int, int, list[str], np.ndarray],
+            ) -> tuple[str, list[dict[str, Any]]]:
+                cid_i, c0, c1, terms_i, weights_i = item
+                y_pred_i = y_maxup[:, c0:c1]
+                _, y_cwa_i, y_owa_i, _ = load_semi_ready_go_targets(
+                    go_targets_base / cid_i / "test_targets.parquet",
+                    expected_ids=test_ids_ref,
+                )
+                cl_te = evaluate_predictions_filtered(
+                    y_pred=y_pred_i,
+                    labels=terms_i,
+                    y_eval_cafa=y_cwa_i,
+                    y_eval_owa=y_owa_i,
+                    weights=weights_i,
+                    is_deeploc=False,
+                    min_positives=min_eval_pos,
+                    normalize_go=False,
+                )
+                c_rows = compute_cluster_class_test_scores(
+                    y_test_pred=y_pred_i,
+                    labels=terms_i,
+                    y_test_cwa=y_cwa_i,
+                    y_test_owa=y_owa_i,
+                    cluster_test_metrics=cl_te,
+                    task_name=t_u,
+                    cluster_id=cid_i,
+                    is_deeploc=False,
+                    min_positives=min_eval_pos,
+                    val_preds_parquet=preds_dir / f"{cid_i}_val_preds.parquet",
+                    target_dir=go_targets_base / cid_i,
+                    cluster_oof_metrics=_load_summary_oof(cid_i),
+                    weights=weights_i,
+                )
+                return cid_i, c_rows
+
+            task_rows: list[dict[str, Any]] = []
+            n_thr = min(6, len(cluster_slices))
+            if n_thr > 1:
+                with ThreadPoolExecutor(max_workers=n_thr) as pool:
+                    for cid_i, c_rows in pool.map(_eval_cluster_classes, cluster_slices):
+                        task_rows.extend(c_rows)
+                        result_by_cid[cid_i] = [round(100.0 * float(r["class_overall_score"]), 4) for r in c_rows]
+            else:
+                for sl in cluster_slices:
+                    cid_i, c_rows = _eval_cluster_classes(sl)
+                    task_rows.extend(c_rows)
+                    result_by_cid[cid_i] = [round(100.0 * float(r["class_overall_score"]), 4) for r in c_rows]
+
+            existing_rows_by_task[t_u] = task_rows
+            existing_completed_by_task[t_u] = ready_cids
+            table_dirty = True
+        except Exception:
+            continue
+
+    if table_dirty:
+        try:
+            all_rows = [
+                r
+                for t_k in ("MF", "BP", "CC", "DEEPLOC")
+                for r in existing_rows_by_task.get(t_k, [])
+            ]
+            if all_rows:
+                df_out = pl.DataFrame(all_rows).select(
+                    [
+                        "class_code",
+                        "task",
+                        "cluster_id",
+                        "class_overall_score",
+                        "class_owa_score",
+                        "class_cwa_score",
+                    ]
+                )
+                tmp_tsv = exp_dir / f".class_test_scores.{os.getpid()}.tmp.tsv"
+                df_out.write_csv(tmp_tsv, separator="\t", null_value="NA")
+                os.replace(tmp_tsv, scores_tsv_path)
+            atomic_write_json(
+                scores_meta_path,
+                {
+                    "method": "max_up",
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                    "n_classes": len(all_rows),
+                    "completed_cids_by_task": existing_completed_by_task,
+                },
+            )
+            # Clean up legacy hidden figures cache if present
+            legacy_cache = exp_dir / "figures" / ".r3_test_maxup_class_scores_cache.json"
+            if legacy_cache.is_file():
+                legacy_cache.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    return _fill_fallback_for_missing()
+
+
 def _collect_phase2_r3_cluster_records(
     exp_dir: Path,
     planned_tasks: list[str] | None = None,
@@ -1556,13 +1867,22 @@ def plot_phase2_optimization_timeline(
         planned_tasks,
         r2_selected_by_task,
         r3_planned_by_task,
-        _cluster_coords,
+        cluster_coords,
         r3_test_metrics_by_cid,
         r1_trials_by_task,
         r2_trials_by_task,
         timeline_trials_by_task,
         test_timeline_by_task,
     ) = _collect_phase2_r3_cluster_records(exp_dir, planned_tasks)
+
+    r3_class_scores_by_cid = compute_or_load_r3_test_normalized_class_scores(
+        exp_dir=exp_dir,
+        exp_cfg=exp_cfg,
+        planned_tasks=planned_tasks,
+        r3_planned_by_task=r3_planned_by_task,
+        cluster_coords=cluster_coords,
+        r3_test_metrics_by_cid=r3_test_metrics_by_cid,
+    )
 
     if n_random_configs is None and exp_cfg.get("n_random_configs") is not None:
         n_random_configs = int(exp_cfg["n_random_configs"])
@@ -1835,6 +2155,9 @@ def plot_phase2_optimization_timeline(
         if cid in r3_test_metrics_by_cid
     )
 
+    n_r3_classes_total = 0
+    n_r3_classes_done = 0
+
     if bar_tasks:
         x_pos = np.arange(len(bar_tasks), dtype=np.float64)
         bar_w = 0.56
@@ -1846,23 +2169,25 @@ def plot_phase2_optimization_timeline(
             cids_t = r3_planned_by_task.get(t_u, [])
             c_untr = c_lt30 = c_lt50 = c_lt60 = c_lt70 = c_lt80 = c_ge80 = 0
             for cid in cids_t:
-                m_info = r3_test_metrics_by_cid.get(cid)
-                if m_info is None or m_info.get("overall_pct") is None:
-                    c_untr += 1
+                class_scores = r3_class_scores_by_cid.get(cid)
+                if not class_scores:
+                    n_untr_c = int((cluster_coords.get(cid) or {}).get("n_terms") or (15 if t_u == "DEEPLOC" else 30))
+                    c_untr += max(1, n_untr_c)
                 else:
-                    sc = float(m_info["overall_pct"])
-                    if sc < 30.0:
-                        c_lt30 += 1
-                    elif sc < 50.0:
-                        c_lt50 += 1
-                    elif sc < 60.0:
-                        c_lt60 += 1
-                    elif sc < 70.0:
-                        c_lt70 += 1
-                    elif sc < 80.0:
-                        c_lt80 += 1
-                    else:
-                        c_ge80 += 1
+                    for sc in class_scores:
+                        sc_f = float(sc)
+                        if sc_f < 30.0:
+                            c_lt30 += 1
+                        elif sc_f < 50.0:
+                            c_lt50 += 1
+                        elif sc_f < 60.0:
+                            c_lt60 += 1
+                        elif sc_f < 70.0:
+                            c_lt70 += 1
+                        elif sc_f < 80.0:
+                            c_lt80 += 1
+                        else:
+                            c_ge80 += 1
             counts_by_tier["lt30"].append(c_lt30)
             counts_by_tier["lt50"].append(c_lt50)
             counts_by_tier["lt60"].append(c_lt60)
@@ -1870,8 +2195,12 @@ def plot_phase2_optimization_timeline(
             counts_by_tier["lt80"].append(c_lt80)
             counts_by_tier["ge80"].append(c_ge80)
             counts_by_tier["untrained"].append(c_untr)
-            totals_per_task.append(max(1, len(cids_t)))
-            dones_per_task.append(len(cids_t) - c_untr)
+            tot_t = c_lt30 + c_lt50 + c_lt60 + c_lt70 + c_lt80 + c_ge80 + c_untr
+            done_t = tot_t - c_untr
+            totals_per_task.append(max(1, tot_t))
+            dones_per_task.append(done_t)
+            n_r3_classes_total += tot_t
+            n_r3_classes_done += done_t
 
         totals_arr = np.array(totals_per_task, dtype=np.float64)
         bottoms = np.zeros(len(bar_tasks), dtype=np.float64)
@@ -1908,10 +2237,10 @@ def plot_phase2_optimization_timeline(
         ax_r3.set_xticks(x_pos)
         ax_r3.set_xticklabels(
             [
-                f"{task_display.get(t_u, t_u)}\n({d_n}/{len(r3_planned_by_task.get(t_u, []))})"
-                for t_u, d_n in zip(bar_tasks, dones_per_task)
+                f"{task_display.get(t_u, t_u)}\n({d_n:,}/{tot_n:,})"
+                for t_u, d_n, tot_n in zip(bar_tasks, dones_per_task, totals_per_task)
             ],
-            fontsize=9.4,
+            fontsize=8.8,
             fontweight="bold",
             color="#1f2937",
         )
@@ -1953,14 +2282,14 @@ def plot_phase2_optimization_timeline(
         )
 
     ax_r3.set_title(
-        f"A3: Round 3 Quality Tiers — Test max_up ({n_r3_done}/{n_r3_total} trained)",
-        fontsize=11.4,
+        f"A3: Round 3 Class Quality Tiers — Test max_up ({n_r3_classes_done:,}/{n_r3_classes_total:,} classes)",
+        fontsize=10.8,
         fontweight="bold",
         color="#111827",
         pad=10,
     )
-    ax_r3.set_xlabel("Task (Trained / Planned Clusters)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=6)
-    ax_r3.set_ylabel("Cluster Share (%)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
+    ax_r3.set_xlabel("Task (Trained / Planned Classes)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=6)
+    ax_r3.set_ylabel("Class Share (%)", fontsize=10.0, fontweight="bold", color="#374151", labelpad=5)
 
     # Shared top legend: Task colors/shapes + line-style cue
     legend_handles_a: list[Any] = []

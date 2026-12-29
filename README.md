@@ -81,3 +81,27 @@ Saídas geradas em `outputs/splits/protein_split-test_perc={TEST_PERC}-splits={N
 ```bash
 bash experiment_scripts/run_phase1_training.sh
 ```
+
+### Inferência em CPU (`bin/predict.py`) e Empacotamento de Model Release (`bin/build_model_release.py`)
+
+1. **Predição completa em CPU (`bin/predict.py`):** executa extração de embeddings do PLM (`ESM2` / `Ankh2`), autoencoders de contexto biológico (`InterPro` e `Taxallnomy`), features físico-químicas discretizadas na sequência completa, inferência nos meta-modelos ONNX (`MF`, `BP`, `CC`, `DEEPLOC`) e propagação hierárquica no grafo GO, gerando o arquivo `predictions.tsv` de 8 colunas (`protein_id`, `prediction_score`, `task`, `class_code`, `class_name`, `class_overall_score`, `class_owa_score`, `class_cwa_score`, filtrável via `--min-overall-score`) e Parquets por tarefa:
+
+```bash
+~/.conda/envs/pprism_cpu/bin/python bin/predict.py \
+  --fasta my_proteins.fasta \
+  --interpro-input my_interproscan.tsv \
+  --taxid-input my_taxids.tsv \
+  --onnx-models-dir outputs/experiments/<experimento>/onnx_models \
+  --output-dir outputs/my_predictions \
+  --min-overall-score 0.50 \
+  --local-files-only
+```
+
+2. **Empacotamento de Model Release auto-encapsulada (`outputs/releases/`):** copia apenas o conjunto mínimo de arquivos Python necessários para inferência em CPU, definições de ambiente (`env/environment.yml` e `env/requirements.txt`), modelos ONNX, PLM, autoencoders, arquivos de referência (`refs/`) e exemplos (`examples/`):
+
+```bash
+~/.conda/envs/pprism_cpu/bin/python bin/build_model_release.py \
+  --experiment-dir outputs/experiments/<experimento> \
+  --release-name proteo-prism-base \
+  --release-line base
+```

@@ -32,9 +32,233 @@ import polars as pl
 from sklearn.metrics import average_precision_score
 
 from proteo_prism.gene_ontology import calc_normalized_y_pred, create_ontology_dictionaries_full
+from proteo_prism.optimization_utils import evaluate_predictions_filtered
 from proteo_prism.phase1_data import load_go_ia_dict
 
-PER_TERM_CACHE_VERSION = 1
+PER_TERM_CACHE_VERSION = 2
+
+
+def resolve_class_scores_with_cluster_placeholders(
+    raw_test_col: dict[str, Any] | None,
+    raw_oof_col: dict[str, Any] | None,
+    cluster_test_metrics: dict[str, Any] | None,
+    cluster_oof_metrics: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Canonical rule for class-specific Test scores (`Overall Score`, `OWA Score`, `CWA Score`):
+      1. Never compute `Overall Score` from CWA alone (`Overall Score` is always
+         `0.5 * (OWA Score + CWA Score)`).
+      2. If the class is sufficiently represented on the Test set (`raw_test_col['CWA Score']`
+         is available):
+           - `CWA`: use the class's individual Test CWA metrics.
+           - `OWA`: default to the cluster's Test OWA metrics as placeholders; if the class's
+             individual Test OWA metrics can be calculated, replace with those.
+      3. Only when the class is NOT represented enough on the Test set (`raw_test_col['CWA Score']`
+         is `None`), switch to Validation OOF with the same placeholder logic:
+           - `CWA`: use the class's individual OOF CWA if calculable, else cluster OOF CWA.
+           - `OWA`: default to cluster OOF OWA; if individual OOF OWA is calculable, replace with it.
+      4. If OOF is unavailable as well, fall back to the cluster's Test metrics.
+    """
+    te_col = raw_test_col or {}
+    va_col = raw_oof_col or {}
+    cl_te = cluster_test_metrics or {}
+    cl_va = cluster_oof_metrics or {}
+
+    def _pick_triplet(
+        src: dict[str, Any],
+        prefix: str,
+    ) -> tuple[float, float, float, float] | None:
+        sc = src.get(f"{prefix} Score")
+        if sc is None:
+            return None
+        mcc = src.get(f"{prefix} MCC")
+        ap = src.get(f"{prefix} AUPRC")
+        fm = src.get(f"{prefix} Fmax")
+        sc_f = float(sc)
+        return (
+            float(mcc) if mcc is not None else sc_f,
+            float(ap) if ap is not None else sc_f,
+            float(fm) if fm is not None else sc_f,
+            sc_f,
+        )
+
+    te_cwa = _pick_triplet(te_col, "CWA")
+    if te_cwa is not None:
+        # Class is represented on the Test set
+        cwa_mcc, cwa_auprc, cwa_fmax, cwa_score = te_cwa
+        cwa_src = "class_test"
+
+        te_owa = _pick_triplet(te_col, "OWA")
+        if te_owa is not None:
+            owa_mcc, owa_auprc, owa_fmax, owa_score = te_owa
+            owa_src = "class_test"
+        else:
+            cl_te_owa = _pick_triplet(cl_te, "OWA") or _pick_triplet(cl_va, "OWA")
+            if cl_te_owa is None:
+                raise ValueError("Cluster placeholder OWA metrics are missing for Test resolution.")
+            owa_mcc, owa_auprc, owa_fmax, owa_score = cl_te_owa
+            owa_src = "cluster_test" if _pick_triplet(cl_te, "OWA") is not None else "cluster_oof_val"
+        eval_split = "test"
+    else:
+        # Class not represented enough on Test -> use Validation OOF with cluster placeholders
+        va_cwa = _pick_triplet(va_col, "CWA")
+        cl_va_cwa = _pick_triplet(cl_va, "CWA") or _pick_triplet(cl_te, "CWA")
+        if va_cwa is not None:
+            cwa_mcc, cwa_auprc, cwa_fmax, cwa_score = va_cwa
+            cwa_src = "class_oof_val"
+            eval_split = "oof_val"
+        elif cl_va_cwa is not None:
+            cwa_mcc, cwa_auprc, cwa_fmax, cwa_score = cl_va_cwa
+            cwa_src = "cluster_oof_val" if _pick_triplet(cl_va, "CWA") is not None else "cluster_test"
+            eval_split = "oof_val" if _pick_triplet(cl_va, "CWA") is not None else "cluster_test_fallback"
+        else:
+            raise ValueError("Neither class nor cluster CWA metrics available across Test or OOF.")
+
+        va_owa = _pick_triplet(va_col, "OWA")
+        cl_va_owa = _pick_triplet(cl_va, "OWA") or _pick_triplet(cl_te, "OWA")
+        if va_owa is not None and eval_split == "oof_val":
+            owa_mcc, owa_auprc, owa_fmax, owa_score = va_owa
+            owa_src = "class_oof_val"
+        elif cl_va_owa is not None:
+            owa_mcc, owa_auprc, owa_fmax, owa_score = cl_va_owa
+            owa_src = "cluster_oof_val" if _pick_triplet(cl_va, "OWA") is not None else "cluster_test"
+        else:
+            raise ValueError("Neither class nor cluster OWA metrics available across OOF or Test.")
+
+    overall_score = 0.5 * (owa_score + cwa_score)
+    return {
+        "eval_split": eval_split,
+        "cwa_source": cwa_src,
+        "owa_source": owa_src,
+        "eval_source": f"{eval_split}(cwa:{cwa_src},owa:{owa_src})",
+        "OWA MCC": round(owa_mcc, 6),
+        "OWA AUPRC": round(owa_auprc, 6),
+        "OWA Fmax": round(owa_fmax, 6),
+        "OWA Score": round(owa_score, 6),
+        "CWA MCC": round(cwa_mcc, 6),
+        "CWA AUPRC": round(cwa_auprc, 6),
+        "CWA Fmax": round(cwa_fmax, 6),
+        "CWA Score": round(cwa_score, 6),
+        "Overall Score": round(overall_score, 6),
+    }
+
+
+def compute_cluster_class_test_scores(
+    y_test_pred: np.ndarray,
+    labels: list[str],
+    y_test_cwa: np.ndarray,
+    y_test_owa: np.ndarray,
+    cluster_test_metrics: dict[str, Any],
+    *,
+    task_name: str,
+    cluster_id: str,
+    is_deeploc: bool = False,
+    min_positives: int = 5,
+    val_preds_parquet: Path | None = None,
+    target_dir: Path | None = None,
+    cluster_oof_metrics: dict[str, Any] | None = None,
+    weights: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Compute class-specific test scores (`class_overall_score`, `class_owa_score`,
+    `class_cwa_score`) for all classes in a trained cluster, strictly following the
+    canonical `AGENTS.md` cluster-placeholder OWA/OOF rule.
+
+    Only loads Validation OOF predictions/targets when at least one class in the
+    cluster lacks sufficient Test representation (`n_test_cwa_pos < min_positives`).
+    """
+    y_tp = np.asarray(y_test_pred, dtype=np.float32)
+    y_tc = np.asarray(y_test_cwa, dtype=np.float32)
+    y_to = np.asarray(y_test_owa, dtype=np.float32)
+    if is_deeploc:
+        in_dl = ~np.isnan(y_to).all(axis=1)
+        if np.any(in_dl):
+            y_tp, y_tc, y_to = y_tp[in_dl], y_tc[in_dl], y_to[in_dl]
+
+    raw_te_list = compute_per_column_metrics_matrix(
+        y_tp, labels, y_tc, y_to, {}, min_positives=min_positives
+    )
+    raw_te_map = {d["term"]: d for d in raw_te_list}
+
+    needs_oof = any(d.get("CWA Score") is None for d in raw_te_list)
+    raw_oof_map: dict[str, dict[str, Any]] = {}
+    cl_oof = dict(cluster_oof_metrics or {})
+
+    if needs_oof and val_preds_parquet is not None and target_dir is not None and val_preds_parquet.is_file():
+        try:
+            vdf = pl.read_parquet(val_preds_parquet, columns=["id", "val_split_id", "oof_pred"]).filter(
+                pl.col("oof_pred").is_not_null()
+            )
+            if vdf.height > 0:
+                split_ids = sorted(int(s) for s in vdf["val_split_id"].unique().to_list())
+                p_chunks, c_chunks, o_chunks = [], [], []
+                for k in split_ids:
+                    ft_p = target_dir / f"fold_{k}_val_targets.parquet"
+                    if not ft_p.is_file():
+                        continue
+                    sub = vdf.filter(pl.col("val_split_id") == k)
+                    sub_ids = sub["id"].to_list()
+                    _, s_cwa, s_owa = _load_Cluster_target_arrays(ft_p, expected_ids=sub_ids)
+                    s_col = sub["oof_pred"]
+                    s_pred = (
+                        s_col.to_numpy().astype(np.float32, copy=False)
+                        if isinstance(s_col.dtype, pl.Array)
+                        else np.stack(s_col.to_list()).astype(np.float32, copy=False)
+                    )
+                    p_chunks.append(s_pred)
+                    c_chunks.append(s_cwa)
+                    o_chunks.append(s_owa)
+                if p_chunks:
+                    y_vp = np.concatenate(p_chunks, axis=0)
+                    y_vc = np.concatenate(c_chunks, axis=0)
+                    y_vo = np.concatenate(o_chunks, axis=0)
+                    if is_deeploc:
+                        in_dl_v = ~np.isnan(y_vo).all(axis=1)
+                        if np.any(in_dl_v):
+                            y_vp, y_vc, y_vo = y_vp[in_dl_v], y_vc[in_dl_v], y_vo[in_dl_v]
+                    if not cl_oof or cl_oof.get("OWA Score") is None or cl_oof.get("CWA Score") is None:
+                        w_arr = (
+                            np.asarray(weights, dtype=np.float64)
+                            if weights is not None
+                            else np.ones(len(labels), dtype=np.float64)
+                        )
+                        cl_oof = evaluate_predictions_filtered(
+                            y_pred=y_vp,
+                            labels=labels,
+                            y_eval_cafa=y_vc,
+                            y_eval_owa=y_vo,
+                            weights=w_arr,
+                            is_deeploc=is_deeploc,
+                            min_positives=min_positives,
+                            normalize_go=False,
+                        )
+                    raw_oof_list = compute_per_column_metrics_matrix(
+                        y_vp, labels, y_vc, y_vo, {}, min_positives=min_positives
+                    )
+                    raw_oof_map = {d["term"]: d for d in raw_oof_list}
+        except Exception:
+            pass
+
+    out_rows: list[dict[str, Any]] = []
+    t_upper = str(task_name).upper()
+    for lbl in labels:
+        resolved = resolve_class_scores_with_cluster_placeholders(
+            raw_test_col=raw_te_map.get(lbl),
+            raw_oof_col=raw_oof_map.get(lbl),
+            cluster_test_metrics=cluster_test_metrics,
+            cluster_oof_metrics=cl_oof,
+        )
+        out_rows.append(
+            {
+                "class_code": str(lbl),
+                "task": t_upper,
+                "cluster_id": str(cluster_id),
+                "class_overall_score": resolved["Overall Score"],
+                "class_owa_score": resolved["OWA Score"],
+                "class_cwa_score": resolved["CWA Score"],
+            }
+        )
+    return out_rows
 
 
 def _load_Cluster_target_arrays(
@@ -65,6 +289,7 @@ def compute_per_column_metrics_matrix(
     ia_weights: dict[str, float],
     min_positives: int = 5,
     min_negatives: int = 1,
+    cluster_placeholder_metrics: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Vectorized per-column computation of CWA and OWA metrics matching `custom_statistics.py`.
@@ -151,19 +376,40 @@ def compute_per_column_metrics_matrix(
         o_pos = int(n_owa_pos[j])
         o_neg = int(n_owa_neg[j])
 
-        # CWA metrics
+        cwa_src = "class"
         if c_pos >= min_positives and c_neg >= min_negatives:
             c_auprc = float(average_precision_score(cwa_pos_mask[:, j].astype(int), y_pred_norm[:, j]))
             c_fmax = float(cwa_fmax_all[j])
             c_mcc = float(cwa_mcc_all[j])
             c_score = (c_mcc + c_auprc + c_fmax) / 3.0
+        elif cluster_placeholder_metrics and cluster_placeholder_metrics.get("CWA Score") is not None:
+            c_score = float(cluster_placeholder_metrics["CWA Score"])
+            c_mcc = float(cluster_placeholder_metrics.get("CWA MCC", c_score))
+            c_auprc = float(cluster_placeholder_metrics.get("CWA AUPRC", c_score))
+            c_fmax = float(cluster_placeholder_metrics.get("CWA Fmax", c_score))
+            cwa_src = "cluster_placeholder"
         else:
             c_auprc = None
             c_fmax = None
             c_mcc = None
             c_score = None
+            cwa_src = "none"
 
-        # OWA metrics — strictly None if insufficient positives OR zero explicit negatives!
+        # OWA metrics — default to cluster OWA placeholder when provided; replace with
+        # individual class OWA whenever `o_pos >= min_positives` and `o_neg >= min_negatives`.
+        owa_src = "none"
+        if cluster_placeholder_metrics and cluster_placeholder_metrics.get("OWA Score") is not None:
+            o_score = float(cluster_placeholder_metrics["OWA Score"])
+            o_mcc = float(cluster_placeholder_metrics.get("OWA MCC", o_score))
+            o_auprc = float(cluster_placeholder_metrics.get("OWA AUPRC", o_score))
+            o_fmax = float(cluster_placeholder_metrics.get("OWA Fmax", o_score))
+            owa_src = "cluster_placeholder"
+        else:
+            o_auprc = None
+            o_fmax = None
+            o_mcc = None
+            o_score = None
+
         if o_pos >= min_positives and o_neg >= min_negatives:
             vm = owa_valid[:, j]
             yt_owa = (y_owa[vm, j] >= 0.5).astype(int)
@@ -173,16 +419,7 @@ def compute_per_column_metrics_matrix(
                 o_fmax = float(owa_fmax_all[j])
                 o_mcc = float(owa_mcc_all[j])
                 o_score = (o_mcc + o_auprc + o_fmax) / 3.0
-            else:
-                o_auprc = None
-                o_fmax = None
-                o_mcc = None
-                o_score = None
-        else:
-            o_auprc = None
-            o_fmax = None
-            o_mcc = None
-            o_score = None
+                owa_src = "class"
 
         overall_strict = (
             0.5 * (o_score + c_score)
@@ -198,6 +435,8 @@ def compute_per_column_metrics_matrix(
                 "n_cwa_neg": c_neg,
                 "n_owa_pos": o_pos,
                 "n_owa_neg": o_neg,
+                "cwa_source": cwa_src,
+                "owa_source": owa_src,
                 "OWA MCC": round(o_mcc, 6) if o_mcc is not None else None,
                 "OWA AUPRC": round(o_auprc, 6) if o_auprc is not None else None,
                 "OWA Fmax": round(o_fmax, 6) if o_fmax is not None else None,
@@ -287,6 +526,10 @@ def load_or_compute_experiment_per_term_metrics(
         if not val_parquet.exists() or not cluster_target_dir.exists():
             continue
 
+        cluster_weights = np.array([float(ia_weights.get(lbl, 1.0)) for lbl in labels], dtype=np.float64)
+        cluster_oof_metrics: dict[str, Any] = {}
+        cluster_test_metrics: dict[str, Any] = {}
+
         # 1. OOF Validation per-term metrics (only if all active splits are populated in oof_pred)
         vdf = pl.read_parquet(val_parquet, columns=["id", "val_split_id", "oof_pred"])
         if vdf["oof_pred"].null_count() == 0:
@@ -313,13 +556,34 @@ def load_or_compute_experiment_per_term_metrics(
             y_oof_norm = calc_normalized_y_pred(
                 y_oof_pred, labels, parents_dict, children_dict, go_sortings[ont_prefix]
             )
-            oof_term_list = compute_per_column_metrics_matrix(
+            cluster_oof_metrics = evaluate_predictions_filtered(
+                y_pred=y_oof_norm,
+                labels=labels,
+                y_eval_cafa=y_oof_cwa,
+                y_eval_owa=y_oof_owa,
+                weights=cluster_weights,
+                is_deeploc=False,
+                min_positives=min_eval_pos,
+                normalize_go=False,
+            )
+            oof_term_raw = compute_per_column_metrics_matrix(
                 y_oof_norm, labels, y_oof_cwa, y_oof_owa, ia_weights, min_positives=min_eval_pos
             )
+            oof_term_list = compute_per_column_metrics_matrix(
+                y_oof_norm,
+                labels,
+                y_oof_cwa,
+                y_oof_owa,
+                ia_weights,
+                min_positives=min_eval_pos,
+                cluster_placeholder_metrics=cluster_oof_metrics,
+            )
         else:
+            oof_term_raw = []
             oof_term_list = []
 
         # 2. Time-Split Test Ensemble per-term metrics
+        test_term_raw = []
         test_term_list = []
         if test_parquet.exists() and (cluster_target_dir / "test_targets.parquet").exists():
             tdf = pl.read_parquet(test_parquet, columns=["id", "ensemble_mean"])
@@ -333,22 +597,54 @@ def load_or_compute_experiment_per_term_metrics(
                 y_test_norm = calc_normalized_y_pred(
                     y_test_pred, labels, parents_dict, children_dict, go_sortings[ont_prefix]
                 )
-                test_term_list = compute_per_column_metrics_matrix(
+                cluster_test_metrics = evaluate_predictions_filtered(
+                    y_pred=y_test_norm,
+                    labels=labels,
+                    y_eval_cafa=y_test_cwa,
+                    y_eval_owa=y_test_owa,
+                    weights=cluster_weights,
+                    is_deeploc=False,
+                    min_positives=min_eval_pos,
+                    normalize_go=False,
+                )
+                test_term_raw = compute_per_column_metrics_matrix(
                     y_test_norm, labels, y_test_cwa, y_test_owa, ia_weights, min_positives=min_eval_pos
                 )
+                test_term_list = compute_per_column_metrics_matrix(
+                    y_test_norm,
+                    labels,
+                    y_test_cwa,
+                    y_test_owa,
+                    ia_weights,
+                    min_positives=min_eval_pos,
+                    cluster_placeholder_metrics=cluster_test_metrics,
+                )
 
+        oof_raw_by_term = {d["term"]: d for d in oof_term_raw}
+        test_raw_by_term = {d["term"]: d for d in test_term_raw}
         oof_by_term = {d["term"]: d for d in oof_term_list}
         test_by_term = {d["term"]: d for d in test_term_list}
 
         for term in labels:
             if term not in oof_by_term and term not in test_by_term:
                 continue
+            resolved_test = (
+                resolve_class_scores_with_cluster_placeholders(
+                    raw_test_col=test_raw_by_term.get(term),
+                    raw_oof_col=oof_raw_by_term.get(term),
+                    cluster_test_metrics=cluster_test_metrics,
+                    cluster_oof_metrics=cluster_oof_metrics,
+                )
+                if (cluster_test_metrics or cluster_oof_metrics)
+                else test_by_term.get(term)
+            )
             per_ont[ont_prefix][term] = {
                 "term": term,
                 "cluster_id": cluster_id,
                 "ia_weight": round(float(ia_weights.get(term, 0.0)), 6),
                 "oof": oof_by_term.get(term),
-                "test": test_by_term.get(term),
+                "test": resolved_test,
+                "test_strict_no_oof_fallback": test_by_term.get(term),
             }
 
     payload = {

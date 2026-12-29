@@ -4,6 +4,8 @@ outputs
 data/go*
 data/*.parquet
 data/pddb2
+data/pddb2_recalc
+data/plm_models
 data/.hf_cache
 external_tools/InformationAccretion
 env/
@@ -16,6 +18,7 @@ __pycache__/
 
 # C extensions
 *.so
+/models
 
 *_c*_targets.txt
 
