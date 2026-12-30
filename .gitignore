@@ -2,6 +2,8 @@ knowledgebase/projects*
 knowledgebase/project_guidelines.md
 outputs
 data/go*
+data/uniprotkb_sl2go
+data/subcell.txt
 data/*.parquet
 data/pddb2
 data/pddb2_recalc

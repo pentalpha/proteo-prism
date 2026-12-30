@@ -398,3 +398,7 @@ Após validar individualmente HP1, HP2 e HP4, executar o experimento integrativo
 2. **Controle de Violação Topológica (`GO_TPR_Viol_Pct`):** Registrar a taxa de violação da *True Path Rule* (avaliada estritamente sobre `is_a` + `part_of` intra-ontologia) antes e depois do Estágio 3, garantindo que eventuais ganhos de `F-max` não venham acompanhados de degradação estrutural severa.
 3. **Prevenção de Vazamento na Escolha de Pesos:** Qualquer ajuste fino de pesos relacionais (`W_opt`), fator $\gamma$ ou calibração do DeepLoc deve ser selecionado exclusivamente por validação cruzada (*Out-of-Fold*), reservando o conjunto de teste apenas para a avaliação final comparativa das configurações congeladas.
 4. **Registro de Impacto por Subontologia:** Para HP1 e HP2, acompanhar explicitamente se ganhos em `CC` (via `occurs_in`) ou `BP` (via `MF part_of BP` / `regulates`) compensam eventuais perdas de precisão na ontologia de origem.
+
+### 6.7. Amostragem de categorias para minimizar tempo de processamento e memória
+
+Testar muitas regularizações diferentes usando todas as categorias GO preditas pode levar levar a tempos de processamento muito grandes. Analisar o Overall Score de cada categoria modelada, no modo raw. Então, rankear elas. Selecionar top 1200 MF, top 1800 BP e top 700 CC. Permanecer incluir categorias pai dessas, o que com certeza vai expandir o conjunto um pouco.
