@@ -127,7 +127,7 @@ class OrchestratorConfig:
     remove_joblib_after_onnx: bool = False
     offload_cpu_steps: bool = False
     cpu_runner_cpus: int = 8
-    cpu_runner_mem: str = "32G"
+    cpu_runner_mem: str = "64G"
     cpu_runner_time: str = "04:00:00"
     dry_run: bool = False
 
@@ -823,7 +823,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--worker-template", type=Path, default=None, help="Path to ontology GPU worker .slurm script (auto-selected from --phase when omitted)")
     parser.add_argument("--offload-cpu-steps", action="store_true", default=False, help="Offload heavy CPU steps (--prepare-only and --finalize-only / ONNX export) to the least-used NPAD CPU partition via npad_cpu_runner.py")
     parser.add_argument("--cpu-runner-cpus", type=int, default=8, help="CPUs requested when --offload-cpu-steps is enabled")
-    parser.add_argument("--cpu-runner-mem", type=str, default="32G", help="Memory requested when --offload-cpu-steps is enabled")
+    parser.add_argument("--cpu-runner-mem", type=str, default="64G", help="Memory requested when --offload-cpu-steps is enabled")
     parser.add_argument("--cpu-runner-time", type=str, default="04:00:00", help="Walltime requested when --offload-cpu-steps is enabled")
     parser.add_argument("--partition", type=str, default="gpu-8-v100")
     parser.add_argument("--gpus-per-node", type=int, default=1)

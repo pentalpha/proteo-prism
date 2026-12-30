@@ -146,11 +146,37 @@ def calc_normalized_y_pred(
 
     return y_final
 
-def create_ontology_dictionaries(obo_path: str):
+# Relations allowed for target (y_cwa / y_owa) expansion, training, validation and test.
+# Any other relation of go-basic.obo (regulates, positively_regulates, negatively_regulates, ...)
+# must only be used in post-processing (hierarchical regularization).
+STRICT_BACKBONE_RELATIONS = frozenset({"is_a", "part_of"})
+
+
+def read_go_graph(obo_path: str, relations=None):
+    """
+    Read a GO .obo with obonet. If `relations` is given (e.g. `STRICT_BACKBONE_RELATIONS`),
+    every edge whose relation is not in it is dropped BEFORE any ancestor/descendant dictionary
+    is computed. All nodes are kept. `relations=None` keeps the legacy behaviour (all edges).
+    Edges are child -> parent (obonet orientation).
+    """
+    go_graph = obonet.read_obo(obo_path)
+    if relations is None:
+        return go_graph
+    rels = frozenset(relations)
+    filtered = nx.MultiDiGraph()
+    filtered.graph.update(go_graph.graph)
+    filtered.add_nodes_from(go_graph.nodes(data=True))
+    filtered.add_edges_from(
+        (u, v, k, d) for u, v, k, d in go_graph.edges(keys=True, data=True) if k in rels
+    )
+    return filtered
+
+
+def create_ontology_dictionaries(obo_path: str, relations=None):
     # children_dict: key GO ID, value set of all GO IDs that are direct children of the key GO ID (direct connection, not a path)
     # parents_dict: key GO ID, value set of all GO IDs that are direct parents of the key GO ID (direct connection, not a path)
     # In the obonet graph, the edges are directed from the child to the parent (child -> parent). So operations are inverted
-    go_graph = obonet.read_obo(obo_path)
+    go_graph = read_go_graph(obo_path, relations)
     parents_dict = {go_id: set(go_graph.successors(go_id)) for go_id in go_graph.nodes}
     children_dict = {
         go_id: set(go_graph.predecessors(go_id)) for go_id in go_graph.nodes
@@ -187,8 +213,8 @@ def create_ontology_dictionaries_full0(obo_path: str):
     return parents_dict, children_dict, go_sortings
 
 
-def create_ontology_dictionaries_full(obo_path: str):
-    go_graph = obonet.read_obo(obo_path)
+def create_ontology_dictionaries_full(obo_path: str, relations=None):
+    go_graph = read_go_graph(obo_path, relations)
 
     # descendants pega TODOS os ancestrais
     parents_dict = {

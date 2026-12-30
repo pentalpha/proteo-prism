@@ -28,6 +28,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import gc
 import hashlib
 import json
 import os
@@ -606,6 +607,9 @@ def export_pyboost_split_to_onnx(
         )
         with open(tmp_path, "wb") as f:
             f.write(model_proto.SerializeToString())
+        # Release the in-memory protobuf graph before hashing / returning
+        del model_proto
+        gc.collect()
         os.replace(tmp_path, output_onnx_path)
     finally:
         if tmp_path.exists():
@@ -851,34 +855,37 @@ def _compute_pooling_slices(
     return slices
 
 
-def _summarize_feature_importance_by_pooling(
-    split_models: Sequence[Any],
+def _accumulate_feature_importance_from_model(
+    model: Any,
+    n_features: int,
+    total_split: np.ndarray,
+    total_gain: np.ndarray,
+) -> bool:
+    """Accumulate tree split-count and gain feature importances from a single fold model."""
+    has_any = False
+    for tree in getattr(model, "models", []) or []:
+        fi_split = getattr(tree, "feature_importance_split", None)
+        fi_gain = getattr(tree, "feature_importance_gain", None)
+        if fi_split is not None:
+            arr_s = np.asarray(fi_split, dtype=np.float64)
+            if arr_s.shape == (n_features,):
+                total_split += arr_s
+                has_any = True
+        if fi_gain is not None:
+            arr_g = np.asarray(fi_gain, dtype=np.float64)
+            if arr_g.shape == (n_features,):
+                total_gain += arr_g
+                has_any = True
+    return has_any
+
+
+def _finalize_feature_importance_summary(
+    total_split: np.ndarray,
+    total_gain: np.ndarray,
     n_features: int,
     pooling_slices: Sequence[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Aggregate tree split-count and gain feature importances across all fold models."""
-    total_split = np.zeros(n_features, dtype=np.float64)
-    total_gain = np.zeros(n_features, dtype=np.float64)
-    has_any = False
-
-    for model in split_models:
-        for tree in getattr(model, "models", []) or []:
-            fi_split = getattr(tree, "feature_importance_split", None)
-            fi_gain = getattr(tree, "feature_importance_gain", None)
-            if fi_split is not None:
-                arr_s = np.asarray(fi_split, dtype=np.float64)
-                if arr_s.shape == (n_features,):
-                    total_split += arr_s
-                    has_any = True
-            if fi_gain is not None:
-                arr_g = np.asarray(fi_gain, dtype=np.float64)
-                if arr_g.shape == (n_features,):
-                    total_gain += arr_g
-                    has_any = True
-
-    if not has_any:
-        return None
-
+    """Build the pooling-level feature importance summary dict from accumulated totals."""
     sum_split = float(total_split.sum())
     sum_gain = float(total_gain.sum())
     by_pooling: dict[str, dict[str, float]] = {}
@@ -901,6 +908,25 @@ def _summarize_feature_importance_by_pooling(
         "by_pooling": by_pooling,
         "top_gain_feature_indices": [int(i) for i in top_gain_idx if total_gain[i] > 0],
     }
+
+
+def _summarize_feature_importance_by_pooling(
+    split_models: Sequence[Any],
+    n_features: int,
+    pooling_slices: Sequence[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Aggregate tree split-count and gain feature importances across all fold models."""
+    total_split = np.zeros(n_features, dtype=np.float64)
+    total_gain = np.zeros(n_features, dtype=np.float64)
+    has_any = False
+
+    for model in split_models:
+        if _accumulate_feature_importance_from_model(model, n_features, total_split, total_gain):
+            has_any = True
+
+    if not has_any:
+        return None
+    return _finalize_feature_importance_summary(total_split, total_gain, n_features, pooling_slices)
 
 
 def _load_ia_map_if_available(data_dir: Path | None) -> dict[str, float]:
@@ -1128,8 +1154,12 @@ def convert_cluster_to_onnx(
             extra_p = [str(f) for f in ef_raw.get(task_name, []) if str(f) not in base_p]
             poolings = [*base_p, *extra_p]
 
-    # 2. Load and convert every fold `.joblib` -> `fold_<k>.onnx`
-    loaded_models: list[Any] = []
+    # 2. Load, convert, and immediately release every fold `.joblib` -> `fold_<k>.onnx`
+    # Keeping all 5 full Py-Boost models in RAM simultaneously causes OOM on large BP clusters.
+    fi_total_split: np.ndarray | None = None
+    fi_total_gain: np.ndarray | None = None
+    fi_has_any = False
+    first_model_params: dict[str, Any] | None = None
     member_records: list[dict[str, Any]] = []
     active_splits: list[int] = []
 
@@ -1258,7 +1288,22 @@ def convert_cluster_to_onnx(
             }
         )
         active_splits.append(int(fold_k))
-        loaded_models.append(model)
+        if first_model_params is None:
+            first_model_params = {
+                k_p: v_p
+                for k_p, v_p in (getattr(model, "params", {}) or {}).items()
+                if isinstance(v_p, (int, float, str, bool))
+            }
+        if fi_total_split is None:
+            fi_total_split = np.zeros(expected_nfeats, dtype=np.float64)
+            fi_total_gain = np.zeros(expected_nfeats, dtype=np.float64)
+        if _accumulate_feature_importance_from_model(
+            model, expected_nfeats, fi_total_split, fi_total_gain
+        ):
+            fi_has_any = True
+        # Release the fold model immediately before loading the next split
+        del model
+        gc.collect()
 
     assert expected_ntargets is not None
     assert expected_nfeats is not None
@@ -1300,21 +1345,19 @@ def convert_cluster_to_onnx(
         feature_dim=expected_nfeats,
         embed_dims_manifest=feat_manifest.get("embed_dims") if feat_manifest else None,
     )
-    feat_imp_summary = _summarize_feature_importance_by_pooling(
-        split_models=loaded_models,
-        n_features=expected_nfeats,
-        pooling_slices=pooling_slices,
+    feat_imp_summary = (
+        _finalize_feature_importance_summary(
+            fi_total_split, fi_total_gain, expected_nfeats, pooling_slices
+        )
+        if fi_has_any and fi_total_split is not None and fi_total_gain is not None
+        else None
     )
 
     # Extract GBDT hyperparameters from stats/job_config or directly from fold_0 model.params
     gbdt_params = (
         stats_cfg_entry.get("gbdt_params")
         or any_job_cfg.get("gbdt_params")
-        or {
-            k_p: v_p
-            for k_p, v_p in (getattr(loaded_models[0], "params", {}) or {}).items()
-            if isinstance(v_p, (int, float, str, bool))
-        }
+        or (first_model_params or {})
     )
 
     n_splits_total = (
@@ -1425,8 +1468,8 @@ def convert_cluster_to_onnx(
     }
     _atomic_write_json(metadata_out_path, metadata_payload)
 
-    # Free loaded joblib models before running ONNX Runtime verification
-    del loaded_models
+    # Ensure memory is clean before running ONNX Runtime verification
+    gc.collect()
 
     # 6. Optional CPU ONNX Runtime smoke test & GPU-vs-ONNX numerical parity verification
     if verify:
@@ -1458,7 +1501,8 @@ def verify_converted_cluster(
     atol: float = 1e-4,
 ) -> dict[str, Any]:
     """
-    Validate a converted `ONNXClusterMetaModel` on CPU using `onnxruntime`:
+    Validate a converted `ONNXClusterMetaModel` on CPU using `onnxruntime` (streaming
+    one split session at a time so verification stays low-RAM even for multi-GiB clusters):
     1. Always runs a synthetic random input smoke check (`shape`, `dtype`, `[0, 1]` bounds).
     2. If `experiment_dir` predictions (`<cluster_id>_test_preds.parquet`) and
        `features_dir / test.parquet` exist on disk, compares CPU ONNX meta-model predictions
@@ -1475,7 +1519,91 @@ def verify_converted_cluster(
     meta_model = ONNXClusterMetaModel.load(metamodel_dir)
     rng = np.random.default_rng(1337)
     x_dummy = rng.standard_normal((8, meta_model.feature_dim), dtype=np.float32)
-    y_dummy, per_split_dummy = meta_model.predict(x_dummy, return_split_predictions=True)
+
+    # Check if parity check will also run so we only load each huge .onnx file ONCE!
+    parity_X: np.ndarray | None = None
+    parity_pred_df: Any = None
+    if experiment_dir is not None and features_dir is not None and meta_model.poolings:
+        test_feat_pq = Path(features_dir) / "test.parquet"
+        test_pred_pq = Path(experiment_dir) / "predictions" / f"{meta_model.cluster_id}_test_preds.parquet"
+        if test_feat_pq.exists() and test_pred_pq.exists():
+            try:
+                import polars as pl
+
+                feat_df = pl.read_parquet(test_feat_pq, columns=["id", *meta_model.poolings])
+                pred_df = pl.read_parquet(test_pred_pq)
+                if max_rows and max_rows > 0 and feat_df.height > max_rows:
+                    feat_df = feat_df.head(max_rows)
+                    pred_df = pred_df.head(max_rows)
+                if feat_df["id"].to_list() == pred_df["id"].to_list() and "ensemble_mean" in pred_df.columns:
+                    pool_map = {
+                        col: feat_df[col].to_numpy().astype(np.float32, copy=False)
+                        if isinstance(feat_df.schema[col], pl.Array)
+                        else np.stack(feat_df[col].to_list()).astype(np.float32, copy=False)
+                        for col in meta_model.poolings
+                    }
+                    parity_X = meta_model.assemble_features(pool_map)
+                    parity_pred_df = pred_df
+            except Exception:
+                parity_X = None
+                parity_pred_df = None
+
+    # Stream each split session once for BOTH dummy smoke check and real parity check
+    n_dummy = int(x_dummy.shape[0])
+    weights = np.asarray(meta_model.ensemble_weights, dtype=np.float64)
+    w_sum = float(np.sum(weights))
+    weights = (
+        np.full(len(meta_model.members), 1.0 / len(meta_model.members), dtype=np.float64)
+        if w_sum <= 0.0
+        else weights / w_sum
+    )
+
+    dummy_ens_acc = np.zeros((n_dummy, meta_model.n_targets), dtype=np.float64)
+    parity_ens_acc = (
+        np.zeros((int(parity_X.shape[0]), meta_model.n_targets), dtype=np.float64)
+        if parity_X is not None
+        else None
+    )
+    per_split_dummy: dict[str, np.ndarray] = {}
+    onnx_splits: dict[str, np.ndarray] = {}
+    backend_name = "unloaded"
+
+    def _postproc(arr: np.ndarray) -> np.ndarray:
+        if meta_model.apply_sigmoid:
+            arr = _sigmoid_float32(arr)
+        if meta_model.clip_min is not None or meta_model.clip_max is not None:
+            arr = np.clip(
+                arr,
+                meta_model.clip_min if meta_model.clip_min is not None else -np.inf,
+                meta_model.clip_max if meta_model.clip_max is not None else np.inf,
+            ).astype(np.float32, copy=False)
+        return arr
+
+    for idx_m, m in enumerate(meta_model.members):
+        fold_k = int(m["fold"])
+        onnx_path = meta_model.model_dir / str(m["onnx_file"])
+        runner = _SplitONNXRunner(
+            onnx_path=onnx_path,
+            input_name=meta_model.input_tensor_name,
+            output_name=meta_model.output_tensor_name,
+            n_threads=meta_model._n_threads,
+            providers=meta_model._providers,
+            prefer_pyboost_wrapper=meta_model._prefer_pyboost_wrapper,
+        )
+        backend_name = runner.backend_name
+        d_out = _postproc(runner.predict(x_dummy))
+        dummy_ens_acc += weights[idx_m] * d_out.astype(np.float64, copy=False)
+        per_split_dummy[f"split_{fold_k}"] = d_out
+
+        if parity_X is not None and parity_ens_acc is not None:
+            p_out = _postproc(runner.predict(parity_X))
+            parity_ens_acc += weights[idx_m] * p_out.astype(np.float64, copy=False)
+            onnx_splits[f"split_{fold_k}"] = p_out
+
+        del runner
+        gc.collect()
+
+    y_dummy = dummy_ens_acc.astype(np.float32, copy=False)
 
     if y_dummy.shape != (8, meta_model.n_targets):
         raise AssertionError(
@@ -1489,71 +1617,47 @@ def verify_converted_cluster(
     report: dict[str, Any] = {
         "status": "smoke_passed",
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "backend": meta_model.backend_name,
+        "backend": backend_name,
         "n_splits_verified": len(per_split_dummy),
         "smoke_output_min": round(float(np.min(y_dummy)), 7),
         "smoke_output_max": round(float(np.max(y_dummy)), 7),
     }
 
     if meta_model.has_go_hierarchy:
-        y_norm_dummy = meta_model.predict(x_dummy, normalize_go=True)
+        y_norm_dummy = meta_model._normalize_go_predictions(y_dummy)
         if y_norm_dummy.shape != y_dummy.shape or not np.isfinite(y_norm_dummy).all():
             raise AssertionError("GO hierarchy normalization smoke test failed!")
         report["go_hierarchy_normalization_smoke"] = "passed"
 
-    # Optional exact parity check against saved GPU `ensemble_mean` on `test.parquet`
-    if experiment_dir is not None and features_dir is not None and meta_model.poolings:
-        test_feat_pq = Path(features_dir) / "test.parquet"
-        test_pred_pq = Path(experiment_dir) / "predictions" / f"{meta_model.cluster_id}_test_preds.parquet"
-        if test_feat_pq.exists() and test_pred_pq.exists():
-            try:
-                import polars as pl
+    if parity_X is not None and parity_ens_acc is not None and parity_pred_df is not None:
+        onnx_ens = parity_ens_acc.astype(np.float32, copy=False)
+        gpu_ens = np.asarray(parity_pred_df["ensemble_mean"].to_numpy(), dtype=np.float32)
+        abs_diff = np.abs(onnx_ens - gpu_ens)
+        max_diff = float(np.max(abs_diff))
+        mean_diff = float(np.mean(abs_diff))
 
-                feat_df = pl.read_parquet(test_feat_pq, columns=["id", *meta_model.poolings])
-                pred_df = pl.read_parquet(test_pred_pq)
-                if max_rows and max_rows > 0 and feat_df.height > max_rows:
-                    feat_df = feat_df.head(max_rows)
-                    pred_df = pred_df.head(max_rows)
+        split_max_diffs: dict[str, float] = {}
+        for sk, s_arr in onnx_splits.items():
+            if sk in parity_pred_df.columns:
+                gpu_s = np.asarray(parity_pred_df[sk].to_numpy(), dtype=np.float32)
+                split_max_diffs[sk] = float(np.max(np.abs(s_arr - gpu_s)))
 
-                if feat_df["id"].to_list() == pred_df["id"].to_list() and "ensemble_mean" in pred_df.columns:
-                    pool_map = {
-                        col: feat_df[col].to_numpy().astype(np.float32, copy=False)
-                        if isinstance(feat_df.schema[col], pl.Array)
-                        else np.stack(feat_df[col].to_list()).astype(np.float32, copy=False)
-                        for col in meta_model.poolings
-                    }
-                    onnx_ens, onnx_splits = meta_model.predict(
-                        pool_map, return_split_predictions=True
-                    )
-                    gpu_ens = np.asarray(pred_df["ensemble_mean"].to_numpy(), dtype=np.float32)
-                    abs_diff = np.abs(onnx_ens - gpu_ens)
-                    max_diff = float(np.max(abs_diff))
-                    mean_diff = float(np.mean(abs_diff))
-
-                    split_max_diffs: dict[str, float] = {}
-                    for sk, s_arr in onnx_splits.items():
-                        if sk in pred_df.columns:
-                            gpu_s = np.asarray(pred_df[sk].to_numpy(), dtype=np.float32)
-                            split_max_diffs[sk] = float(np.max(np.abs(s_arr - gpu_s)))
-
-                    parity_ok = max_diff <= atol
-                    report.update(
-                        {
-                            "status": "parity_passed" if parity_ok else "parity_warning",
-                            "parity_rows_checked": int(feat_df.height),
-                            "ensemble_max_abs_diff": max_diff,
-                            "ensemble_mean_abs_diff": mean_diff,
-                            "per_split_max_abs_diff": split_max_diffs,
-                            "tolerance": atol,
-                        }
-                    )
-                    if not parity_ok:
-                        warnings.warn(
-                            f"[{meta_model.cluster_id}] GPU vs ONNX max_abs_diff={max_diff:.3e} "
-                            f"exceeded tolerance {atol:.1e}."
-                        )
-            except Exception as exc:
-                report["parity_check_note"] = f"skipped ({exc})"
+        parity_ok = max_diff <= atol
+        report.update(
+            {
+                "status": "parity_passed" if parity_ok else "parity_warning",
+                "parity_rows_checked": int(parity_pred_df.height),
+                "ensemble_max_abs_diff": max_diff,
+                "ensemble_mean_abs_diff": mean_diff,
+                "per_split_max_abs_diff": split_max_diffs,
+                "tolerance": atol,
+            }
+        )
+        if not parity_ok:
+            warnings.warn(
+                f"[{meta_model.cluster_id}] GPU vs ONNX max_abs_diff={max_diff:.3e} "
+                f"exceeded tolerance {atol:.1e}."
+            )
 
     meta_model.unload_sessions()
     return report
@@ -2008,6 +2112,7 @@ class ONNXClusterMetaModel:
         weights: Sequence[float] | None = None,
         normalize_go: bool = False,
         return_split_predictions: bool = False,
+        stream_splits: bool = False,
     ) -> np.ndarray | tuple[np.ndarray, dict[str, np.ndarray]]:
         """
         Compute the meta-model prediction by running every split ONNX model on `X`
@@ -2022,8 +2127,9 @@ class ONNXClusterMetaModel:
                 True-Path hierarchy normalization (`calc_normalized_y_pred`) using the embedded
                 `go_hierarchy` metadata.
             return_split_predictions: If `True`, returns `(ensemble_mean, {'split_<k>': pred_k})`.
+            stream_splits: If `True`, loads and runs strictly ONE split `.onnx` session at a time,
+                freeing each session before loading the next (minimal RAM for standard PCs).
         """
-        self.load_sessions()
         x_mat = self._prepare_feature_matrix(X)
         n_rows = int(x_mat.shape[0])
 
@@ -2045,29 +2151,55 @@ class ONNXClusterMetaModel:
         if n_rows == 0:
             empty = np.empty((0, self.n_targets), dtype=np.float32)
             if return_split_predictions:
-                return empty, {f"split_{fk}": empty.copy() for fk, _ in self._runners}
+                return empty, {f"split_{int(m['fold'])}": empty.copy() for m in self.members}
             return empty
 
         step = n_rows if (batch_size is None or batch_size <= 0) else int(batch_size)
-        ensemble_out = np.empty((n_rows, self.n_targets), dtype=np.float32)
         per_split_out: dict[str, np.ndarray] = (
-            {f"split_{fk}": np.empty((n_rows, self.n_targets), dtype=np.float32) for fk, _ in self._runners}
+            {f"split_{int(m['fold'])}": np.empty((n_rows, self.n_targets), dtype=np.float32) for m in self.members}
             if return_split_predictions
             else {}
         )
 
-        for start in range(0, n_rows, step):
-            end = min(n_rows, start + step)
-            x_chunk = x_mat[start:end]
-            acc = np.zeros((end - start, self.n_targets), dtype=np.float64)
+        if stream_splits:
+            # Release any previously cached sessions so strictly 1 ONNX file lives in RAM at once
+            self.unload_sessions()
+            ens_acc = np.zeros((n_rows, self.n_targets), dtype=np.float64)
+            for w_k, m in zip(norm_weights, self.members):
+                fold_k = int(m["fold"])
+                onnx_path = self.model_dir / str(m["onnx_file"])
+                runner = _SplitONNXRunner(
+                    onnx_path=onnx_path,
+                    input_name=self.input_tensor_name,
+                    output_name=self.output_tensor_name,
+                    n_threads=self._n_threads,
+                    providers=self._providers,
+                    prefer_pyboost_wrapper=self._prefer_pyboost_wrapper,
+                )
+                for start in range(0, n_rows, step):
+                    end = min(n_rows, start + step)
+                    split_pred = self._postprocess_split_output(runner.run(x_mat[start:end]))
+                    ens_acc[start:end] += w_k * split_pred.astype(np.float64)
+                    if return_split_predictions:
+                        per_split_out[f"split_{fold_k}"][start:end] = split_pred
+                del runner
+                gc.collect()
+            ensemble_out = ens_acc.astype(np.float32)
+        else:
+            self.load_sessions()
+            ensemble_out = np.empty((n_rows, self.n_targets), dtype=np.float32)
+            for start in range(0, n_rows, step):
+                end = min(n_rows, start + step)
+                x_chunk = x_mat[start:end]
+                acc = np.zeros((end - start, self.n_targets), dtype=np.float64)
 
-            for w_k, (fold_k, runner) in zip(norm_weights, self._runners):
-                split_pred = self._postprocess_split_output(runner.run(x_chunk))
-                acc += w_k * split_pred.astype(np.float64)
-                if return_split_predictions:
-                    per_split_out[f"split_{fold_k}"][start:end] = split_pred
+                for w_k, (fold_k, runner) in zip(norm_weights, self._runners):
+                    split_pred = self._postprocess_split_output(runner.run(x_chunk))
+                    acc += w_k * split_pred.astype(np.float64)
+                    if return_split_predictions:
+                        per_split_out[f"split_{fold_k}"][start:end] = split_pred
 
-            ensemble_out[start:end] = acc.astype(np.float32)
+                ensemble_out[start:end] = acc.astype(np.float32)
 
         if normalize_go and not self.is_deeploc:
             if not self.go_hierarchy:

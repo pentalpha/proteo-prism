@@ -78,6 +78,7 @@ RELEASE_CANONICAL_BIN_FILES: tuple[str, ...] = (
     "proteo_prism/physic_features.py",
     "proteo_prism/onnx_metamodel.py",
     "proteo_prism/hierarchical_regularization.py",
+    "proteo_prism/multirel_regularization.py",
     "proteo_prism/context_autoencoders/__init__.py",
     "proteo_prism/context_autoencoders/autoencoder.py",
     "proteo_prism/context_autoencoders/onehot_encoder.py",
@@ -375,13 +376,16 @@ def _compute_release_class_scores_tsv(
         cluster_test_eval: dict[str, dict[str, Any]] = {cid: dict(summary_test_by_cid.get(cid, {})) for cid in task_cids}
         cluster_oof_eval: dict[str, dict[str, Any]] = {cid: dict(summary_oof_by_cid.get(cid, {})) for cid in task_cids}
 
+        # Per-class calibration in class_scores.tsv uses pure_minmax_triple when
+        # default inference method is stage2_integrative (avoids circularity with self_trust).
+        calib_method = "pure_minmax_triple" if propagation_method == "stage2_integrative" else propagation_method
         if can_eval_test and test_ids_ref and test_blocks:
             y_te_raw = np.hstack(test_blocks)
             if extra_ancestors:
                 y_te_in = np.hstack([y_te_raw, np.zeros((len(test_ids_ref), len(extra_ancestors)), dtype=np.float32)])
-                y_te_prop = apply_hierarchical_method(y_te_in, propagation_method, dag, observed_mask=obs_mask)
-            elif dag is not None and propagation_method != "raw":
-                y_te_prop = apply_hierarchical_method(y_te_raw, propagation_method, dag)
+                y_te_prop = apply_hierarchical_method(y_te_in, calib_method, dag, observed_mask=obs_mask)
+            elif dag is not None and calib_method != "raw":
+                y_te_prop = apply_hierarchical_method(y_te_raw, calib_method, dag)
             else:
                 y_te_prop = y_te_raw
 
@@ -874,20 +878,34 @@ def build_model_release(
             shutil.copy2(item, dst_plm_dir / item.name)
     print(f"[3/6] Copied InterPro/TaxID autoencoders and PLM '{plm_tag}' -> {rel_models}", flush=True)
 
-    # 4. Convert selected clusters to ONNX inside `<release_dir>/models/onnx_models/`
+    # 4. Copy pre-exported ONNX clusters if available, else convert into `<release_dir>/models/onnx_models/`
     obo_src = data_dir / "go-basic.obo"
+    go_full_obo_src = data_dir / "go.obo"
     onnx_out = rel_models / "onnx_models"
-    _, onnx_manifest = convert_experiment_to_onnx(
-        experiment_dir=experiment_dir,
-        output_dir=onnx_out,
-        data_dir=data_dir,
-        obo_path=obo_src,
-        clusters_filter=selected_clusters,
-        verify=False,
-        overwrite=True,
-    )
+    reuse_src = experiment_dir / "onnx_models"
+    if (reuse_src / "experiment_manifest.json").is_file() and all(
+        (reuse_src / cid / "metadata.json").is_file() for cid in selected_clusters
+    ):
+        onnx_out.mkdir(parents=True, exist_ok=True)
+        for cid in selected_clusters:
+            dst_c = onnx_out / cid
+            if dst_c.exists():
+                shutil.rmtree(dst_c)
+            shutil.copytree(reuse_src / cid, dst_c)
+        onnx_manifest = json.loads((reuse_src / "experiment_manifest.json").read_text(encoding="utf-8"))
+        print(f"[4/6] Reused {len(selected_clusters)} pre-exported ONNX meta-model(s) from {reuse_src} -> {onnx_out}", flush=True)
+    else:
+        _, onnx_manifest = convert_experiment_to_onnx(
+            experiment_dir=experiment_dir,
+            output_dir=onnx_out,
+            data_dir=data_dir,
+            obo_path=obo_src,
+            clusters_filter=selected_clusters,
+            verify=False,
+            overwrite=False,
+        )
+        print(f"[4/6] Converted {len(selected_clusters)} ONNX cluster meta-model(s) -> {onnx_out}", flush=True)
     _enrich_onnx_provenance_from_cluster_summaries(experiment_dir, onnx_out, selected_clusters)
-    print(f"[4/6] Converted {len(selected_clusters)} ONNX cluster meta-model(s) -> {onnx_out}", flush=True)
 
     # 5. Copy reference configs (`refs/`), build compact `taxid_lineages.parquet`, and compute `class_scores.tsv`
     rel_refs = release_dir / "refs"
@@ -897,6 +915,8 @@ def build_model_release(
         if src_rj.is_file():
             shutil.copy2(src_rj, rel_refs / ref_json)
     shutil.copy2(obo_src, rel_refs / "go-basic.obo")
+    if go_full_obo_src.is_file():
+        shutil.copy2(go_full_obo_src, rel_refs / "go.obo")
 
     # Deduplicate 574k-row `data/pddb2/taxid.tsv` into compact (~200 KB) `refs/taxid_lineages.parquet`
     tax_src_tsv = data_dir / "pddb2" / "taxid.tsv"
@@ -976,7 +996,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--clusters", nargs="+", default=None, help="Explicit cluster IDs to include")
     parser.add_argument("--max-clusters-per-task", type=int, default=None, help="Cap clusters per task (e.g. `1` for a 1-model-per-task test release)")
     parser.add_argument("--tasks", nargs="+", choices=["MF", "BP", "CC", "DEEPLOC"], default=None, help="Optional task subset")
-    parser.add_argument("--propagation-method", type=str, default="pure_minmax_triple", help="GO propagation method used for per-class benchmark calibration")
+    parser.add_argument("--propagation-method", type=str, default="stage2_integrative", help="Default GO propagation method packaged in release (`stage2_integrative` or `pure_minmax_triple`)")
     parser.add_argument("--cpu-env-prefix", type=Path, default=Path("/home/pdaasobrinho/.conda/envs/pprism_cpu"), help="Path to CPU Conda environment used to export environment.yml & requirements.txt")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite release directory if it already exists")
     return parser.parse_args(argv)

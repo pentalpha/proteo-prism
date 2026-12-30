@@ -1738,7 +1738,7 @@ def run_phase2_experiment(
                 data_dir=data_dir,
                 obo_path=obo_path,
                 verify=True,
-                overwrite=True,
+                overwrite=False,
             )
             joblib_deleted = False
             if remove_joblib_after_onnx and models_dir.is_dir():

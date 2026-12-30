@@ -29,9 +29,10 @@ BIN_DIR = Path(__file__).resolve().parent
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
-from proteo_prism.hierarchical_regularization import PURE_HIERARCHICAL_METHODS
 from proteo_prism.inference_pipeline import (
+    ALL_PROPAGATION_METHODS,
     DEFAULT_CLASS_SCORES_TSV,
+    DEFAULT_GO_FULL_OBO_PATH,
     DEFAULT_GO_OBO_PATH,
     DEFAULT_INTERPRO_MODEL_DIR,
     DEFAULT_ONNX_MODELS_DIR,
@@ -39,6 +40,7 @@ from proteo_prism.inference_pipeline import (
     DEFAULT_PLM_MODELS_DIR,
     DEFAULT_TAXID_MODEL_DIR,
     DEFAULT_TAXID_REF_PATH,
+    STAGE2_INTEGRATIVE_METHOD,
     run_end_to_end_cpu_inference,
 )
 from proteo_prism.plm_cpu_runner import (
@@ -102,10 +104,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--interpro-model", type=Path, default=DEFAULT_INTERPRO_MODEL_DIR, help="Path to `interpro_autoencoder` directory")
     parser.add_argument("--taxid-model", type=Path, default=DEFAULT_TAXID_MODEL_DIR, help="Path to `taxid_autoencoder` directory")
     parser.add_argument("--physic-bins-json", type=Path, default=DEFAULT_PHYSIC_BINS_JSON, help="Frozen quantile bin edges JSON for physicochemical features")
-    parser.add_argument("--obo-path", type=Path, default=DEFAULT_GO_OBO_PATH, help="GO OBO ontology file for hierarchical propagation")
+    parser.add_argument("--obo-path", type=Path, default=DEFAULT_GO_OBO_PATH, help="GO OBO ontology file (`go-basic.obo`) for intra-ontology hierarchical propagation")
+    parser.add_argument("--go-full-obo-path", type=Path, default=DEFAULT_GO_FULL_OBO_PATH, help="Full GO OBO ontology file (`go.obo`) for Stage 2 cross-ontology propagation")
 
     # Hierarchical propagation & runtime tuning
-    parser.add_argument("--propagation-method", choices=list(PURE_HIERARCHICAL_METHODS), default="pure_minmax_triple", help="Global GO hierarchical propagation method (`MF`, `BP`, `CC`)")
+    parser.add_argument("--propagation-method", choices=list(ALL_PROPAGATION_METHODS), default=STAGE2_INTEGRATIVE_METHOD, help="Global GO hierarchical propagation method (`stage2_integrative` default; pass `pure_minmax_triple` for Stage 1 only)")
     parser.add_argument("--no-missing-ancestors", action="store_true", help="Disable propagating probabilities onto unmodeled ancestor GO terms")
     parser.add_argument("--max-protein-len", type=int, default=DEFAULT_MAX_PROTEIN_LEN, help="Max sequence length for PLM extraction (physicochemical features always use full untruncated sequences)")
     parser.add_argument("--forward-chunk-weight", type=int, default=DEFAULT_MAX_TOKENS_PER_BATCH, help="PLM CPU forward batch weight (`n_proteins * len_of_longest_protein`)")
@@ -142,6 +145,7 @@ def main(argv: list[str] | None = None) -> dict:
         taxid_model_dir=args.taxid_model,
         physic_bins_json=args.physic_bins_json,
         obo_path=args.obo_path,
+        go_full_obo_path=args.go_full_obo_path,
         class_scores_tsv=args.class_scores_tsv,
         propagation_method=args.propagation_method,
         propagate_missing_ancestors=not args.no_missing_ancestors,

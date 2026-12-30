@@ -51,7 +51,11 @@ from proteo_prism.hierarchical_regularization import (
     build_ontology_dag_index,
     get_missing_ancestor_terms,
 )
+from proteo_prism.multirel_regularization import apply_stage2_integrative_champion
 from proteo_prism.onnx_metamodel import ONNXClusterMetaModel, ONNXExperimentMetaModels
+
+STAGE2_INTEGRATIVE_METHOD = "stage2_integrative"
+ALL_PROPAGATION_METHODS: tuple[str, ...] = (STAGE2_INTEGRATIVE_METHOD, *PURE_HIERARCHICAL_METHODS)
 from proteo_prism.physic_features import encode_physic_features_from_sequences
 from proteo_prism.plm_cpu_runner import (
     DEFAULT_MAX_PROTEIN_LEN,
@@ -88,6 +92,10 @@ DEFAULT_PHYSIC_BINS_JSON = _first_existing(
 DEFAULT_GO_OBO_PATH = _first_existing(
     ROOT_DIR / "refs" / "go-basic.obo",
     ROOT_DIR / "data" / "go-basic.obo",
+)
+DEFAULT_GO_FULL_OBO_PATH = _first_existing(
+    ROOT_DIR / "refs" / "go.obo",
+    ROOT_DIR / "data" / "go.obo",
 )
 DEFAULT_TAXID_REF_PATH = _first_existing(
     ROOT_DIR / "refs" / "taxid_lineages.parquet",
@@ -437,8 +445,9 @@ def run_end_to_end_cpu_inference(
     taxid_model_dir: str | Path = DEFAULT_TAXID_MODEL_DIR,
     physic_bins_json: str | Path = DEFAULT_PHYSIC_BINS_JSON,
     obo_path: str | Path = DEFAULT_GO_OBO_PATH,
+    go_full_obo_path: str | Path = DEFAULT_GO_FULL_OBO_PATH,
     class_scores_tsv: str | Path | None = None,
-    propagation_method: str = "pure_minmax_triple",
+    propagation_method: str = STAGE2_INTEGRATIVE_METHOD,
     propagate_missing_ancestors: bool = True,
     min_overall_score: float = 0.0,
     tsv_min_score: float = 0.01,
@@ -450,10 +459,10 @@ def run_end_to_end_cpu_inference(
     reuse_features: bool = True,
     show_progress: bool = True,
 ) -> dict[str, Any]:
-    if propagation_method not in PURE_HIERARCHICAL_METHODS:
+    if propagation_method not in ALL_PROPAGATION_METHODS:
         raise ValueError(
             f"Unknown `propagation_method={propagation_method!r}`. "
-            f"Valid methods: {list(PURE_HIERARCHICAL_METHODS)}"
+            f"Valid methods: {list(ALL_PROPAGATION_METHODS)}"
         )
 
     eff_min_overall = float(min_overall_score)
@@ -684,6 +693,7 @@ def run_end_to_end_cpu_inference(
             batch_size=onnx_batch_size,
             normalize_go=False,
             return_split_predictions=False,
+            stream_splits=True,
         )
         assert isinstance(scores, np.ndarray)
         raw_by_task.setdefault(mm.task, []).append((list(mm.target_labels), scores))
@@ -699,6 +709,7 @@ def run_end_to_end_cpu_inference(
         mm.unload_sessions()
 
     obo_p = Path(obo_path)
+    go_full_obo_p = Path(go_full_obo_path)
     has_go_tasks = any(t in ("MF", "BP", "CC") for t in raw_by_task)
     if has_go_tasks and (propagation_method != "raw" or obo_p.is_file()):
         if propagation_method != "raw" and not obo_p.is_file():
@@ -712,6 +723,46 @@ def run_end_to_end_cpu_inference(
                     term_names_lookup[str(node_id)] = str(node_data["name"])
 
     # 5. Global GO Hierarchical Propagation & Export (`predictions.tsv` + `<TASK>_predictions.parquet`)
+    # Assemble raw matrix per task first so Stage 2 integrative propagation can couple MF/BP/CC + DeepLoc.
+    assembled_raw_by_task: dict[str, tuple[list[str], np.ndarray]] = {}
+    for task_name in sorted(raw_by_task.keys()):
+        blocks = raw_by_task[task_name]
+        col_to_vec: dict[str, np.ndarray] = {}
+        for lbls, mat in blocks:
+            for j, lbl in enumerate(lbls):
+                if lbl not in col_to_vec:
+                    col_to_vec[lbl] = mat[:, j]
+        modeled_terms = list(col_to_vec.keys())
+        y_raw = np.column_stack([col_to_vec[t] for t in modeled_terms]).astype(np.float32, copy=False)
+        assembled_raw_by_task[task_name] = (modeled_terms, y_raw)
+
+    stage2_go_results: dict[str, tuple[list[str], list[str], np.ndarray]] = {}
+    stage2_info: dict[str, Any] = {}
+    effective_prop_method = propagation_method
+    if has_go_tasks and propagation_method == STAGE2_INTEGRATIVE_METHOD:
+        dl_terms_s2, y_dl_s2 = assembled_raw_by_task.get("DEEPLOC", (None, None))
+        quality_map = {
+            code: q.cwa_score
+            for code, q in class_scores_lookup.items()
+            if q.cwa_score is not None
+        }
+        stage2_go_results, stage2_info = apply_stage2_integrative_champion(
+            {t: assembled_raw_by_task[t] for t in ("MF", "BP", "CC") if t in assembled_raw_by_task},
+            gobasic_path=obo_p,
+            go_obo_path=go_full_obo_p,
+            deeploc_terms=dl_terms_s2,
+            y_deeploc=y_dl_s2,
+            class_quality_map=quality_map if quality_map else None,
+            propagate_missing_ancestors=propagate_missing_ancestors,
+        )
+        print(
+            f"[propagate] Stage 2 integrative applied "
+            f"(deeploc_cc={stage2_info['applied_deeploc_cc']}, "
+            f"go_obo_cross={stage2_info['applied_stage2_multirel']}, "
+            f"self_trust_terms={stage2_info['self_trust_terms_used']})",
+            flush=True,
+        )
+
     task_stats: dict[str, dict[str, Any]] = {}
     tsv_col1_pid: list[str] = []
     tsv_col2_pred: list[float] = []
@@ -722,18 +773,14 @@ def run_end_to_end_cpu_inference(
     tsv_col7_owa: list[float | None] = []
     tsv_col8_cwa: list[float | None] = []
 
-    for task_name in sorted(raw_by_task.keys()):
+    for task_name in sorted(assembled_raw_by_task.keys()):
         blocks = raw_by_task[task_name]
-        col_to_vec: dict[str, np.ndarray] = {}
-        for lbls, mat in blocks:
-            for j, lbl in enumerate(lbls):
-                if lbl not in col_to_vec:
-                    col_to_vec[lbl] = mat[:, j]
+        modeled_terms, y_raw = assembled_raw_by_task[task_name]
 
-        modeled_terms = list(col_to_vec.keys())
-        y_raw = np.column_stack([col_to_vec[t] for t in modeled_terms]).astype(np.float32, copy=False)
-
-        if task_name in ("MF", "BP", "CC") and propagation_method != "raw":
+        if task_name in stage2_go_results:
+            all_terms, extra_ancestors, y_final = stage2_go_results[task_name]
+            applied_prop = STAGE2_INTEGRATIVE_METHOD
+        elif task_name in ("MF", "BP", "CC") and propagation_method != "raw":
             extra_ancestors = (
                 get_missing_ancestor_terms(obo_p, task_name, modeled_terms)
                 if propagate_missing_ancestors

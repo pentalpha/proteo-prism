@@ -31,11 +31,6 @@ from typing import Any
 import networkx as nx
 import numpy as np
 import obonet
-from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import average_precision_score
-
-from proteo_prism.custom_statistics import get_sorting_score, nan_macro_average_precision
 
 ONTOLOGY_ROOTS: dict[str, str] = {
     "MF": "GO:0003674",
@@ -1002,6 +997,9 @@ def fit_deeploc_to_cc_oof_calibrators(
     """
     if calibration == "none":
         return {}
+    from sklearn.isotonic import IsotonicRegression
+    from sklearn.linear_model import LogisticRegression
+
     dl_idx_map = {t: i for i, t in enumerate(dl_terms)}
     cc_idx_map = {t: i for i, t in enumerate(cc_terms)}
     calibrators: dict[tuple[str, str], Any] = {}
@@ -1428,6 +1426,179 @@ def _fast_nan_macro_owa_auprc(y_owa: np.ndarray, y_pred: np.ndarray, weights: np
     return float(ap_w_sum / w_sum)
 
 
+def apply_stage2_integrative_champion(
+    raw_matrices_by_task: dict[str, tuple[list[str], np.ndarray]],
+    *,
+    gobasic_path: Path | str,
+    go_obo_path: Path | str,
+    deeploc_terms: list[str] | None = None,
+    y_deeploc: np.ndarray | None = None,
+    class_quality_map: dict[str, float] | None = None,
+    propagate_missing_ancestors: bool = True,
+    gamma: float = 0.50,
+    dl_w_up: float = 1.00,
+    dl_w_down: float = 0.25,
+    self_trust_a: float = 0.20,
+    self_trust_b: float = 0.25,
+    self_trust_min: float = 0.10,
+    self_trust_max: float = 0.75,
+) -> tuple[dict[str, tuple[list[str], list[str], np.ndarray]], dict[str, Any]]:
+    """
+    Production implementation of the Stage 2 winning pipeline
+    (`syn_full_dl_u100_d025_hp23_selftrust_wide_g050`):
+      1. Stage 1 intra-ontology `pure_minmax_triple` on `go-basic.obo` with mild
+         per-class self-trust `w_self = clip(0.20 + 0.25 * q, 0.10, 0.75)`.
+         (Classes without a quality score default to exact `w_self = 1/3`.)
+      2. HP4 decoupled `DeepLoc -> GO-CC` anchoring (`DL_Cytosol11`, `dl_bidir_cap`,
+         `w_up=1.00`, `w_down=0.25`, `reprop_method="pure_minmax_triple"`) when both
+         `DEEPLOC` and `CC` predictions are available.
+      3. Stage 2 multi-relational asymmetric cascade on `go.obo` (`W_wide`, `gamma=0.50`,
+         `min_down` restricted to `{is_a, part_of, occurs_in}`, excluding `has_part`
+         and `*_during`), preserving unmodeled intermediate bridge GO terms.
+
+    Returns `(results_by_task, info_dict)` where each entry of `results_by_task` is
+    `(all_terms, extra_ancestors, y_final_float32)`.
+    """
+    from proteo_prism.hierarchical_regularization import get_missing_ancestor_terms
+
+    go_tasks = [t for t in ("MF", "BP", "CC") if t in raw_matrices_by_task]
+    if not go_tasks:
+        return {}, {"applied_deeploc_cc": False, "applied_stage2_multirel": False}
+
+    gobasic_p = Path(gobasic_path)
+    go_obo_p = Path(go_obo_path)
+
+    all_terms_concat: list[str] = []
+    y_raw_blocks: list[np.ndarray] = []
+    obs_blocks: list[np.ndarray] = []
+    self_w_blocks: list[np.ndarray] = []
+    task_slices: dict[str, tuple[int, int]] = {}
+    modeled_and_extra: dict[str, tuple[list[str], list[str]]] = {}
+
+    cursor = 0
+    n_samples = int(next(iter(raw_matrices_by_task.values()))[1].shape[0])
+    for t_u in go_tasks:
+        modeled_terms, y_raw_t = raw_matrices_by_task[t_u]
+        extra_anc = (
+            get_missing_ancestor_terms(gobasic_p, t_u, modeled_terms)
+            if propagate_missing_ancestors
+            else []
+        )
+        t_terms = [*modeled_terms, *extra_anc]
+        if extra_anc:
+            y_t = np.hstack([y_raw_t, np.zeros((n_samples, len(extra_anc)), dtype=np.float32)])
+            obs_t = np.zeros(len(t_terms), dtype=bool)
+            obs_t[: len(modeled_terms)] = True
+        else:
+            y_t = np.asarray(y_raw_t, dtype=np.float32)
+            obs_t = np.ones(len(t_terms), dtype=bool)
+
+        ws_t = np.full(len(t_terms), 1.0 / 3.0, dtype=np.float32)
+        if class_quality_map:
+            for j, term in enumerate(modeled_terms):
+                q_val = class_quality_map.get(term)
+                if q_val is not None and math.isfinite(q_val):
+                    ws_t[j] = float(
+                        np.clip(
+                            self_trust_a + self_trust_b * float(q_val),
+                            self_trust_min,
+                            self_trust_max,
+                        )
+                    )
+
+        task_slices[t_u] = (cursor, cursor + len(t_terms))
+        modeled_and_extra[t_u] = (modeled_terms, extra_anc)
+        cursor += len(t_terms)
+        all_terms_concat.extend(t_terms)
+        y_raw_blocks.append(y_t)
+        obs_blocks.append(obs_t)
+        self_w_blocks.append(ws_t)
+
+    y_raw_all = np.ascontiguousarray(np.concatenate(y_raw_blocks, axis=1), dtype=np.float32)
+    obs_all = np.concatenate(obs_blocks, axis=0)
+    self_w_all = np.concatenate(self_w_blocks, axis=0)
+
+    # 1. Stage 1 intra-ontology `pure_minmax_triple` with mild self-trust
+    dag_s1 = build_multirel_dag_index(
+        gobasic_p,
+        all_terms_concat,
+        ALL_VALID_RELATIONS,
+        allow_cross_ontology=False,
+    )
+    y_cur = apply_stage1_intra_regularization(
+        y_raw_all,
+        dag_s1,
+        obs_all,
+        target_self_weights=self_w_all,
+    )
+
+    # 2. HP4 decoupled DeepLoc -> GO-CC anchoring (when both CC and DEEPLOC are present)
+    applied_dl_cc = False
+    if "CC" in task_slices and deeploc_terms and y_deeploc is not None:
+        c0, c1 = task_slices["CC"]
+        cc_terms = all_terms_concat[c0:c1]
+        dag_cc = build_multirel_dag_index(
+            gobasic_p,
+            cc_terms,
+            ALL_VALID_RELATIONS,
+            allow_cross_ontology=False,
+        )
+        y_cur = y_cur.copy()
+        y_cur[:, c0:c1] = apply_deeploc_cc_anchoring(
+            y_cur[:, c0:c1],
+            cc_terms,
+            y_deeploc,
+            deeploc_terms,
+            DEEPLOC_MAPPING_VARIANTS["DL_Cytosol11"],
+            dag_cc,
+            mode="dl_bidir_cap",
+            w_up=dl_w_up,
+            w_down=dl_w_down,
+            reprop_method="pure_minmax_triple",
+        )
+        applied_dl_cc = True
+
+    # 3. Stage 2 multi-relational asymmetric cascade on `go.obo` (`W_wide`, `gamma=0.50`)
+    applied_s2 = False
+    if go_obo_p.is_file():
+        dag_m = build_multirel_dag_index(
+            go_obo_p,
+            all_terms_concat,
+            ALL_VALID_RELATIONS,
+            allow_cross_ontology=True,
+        )
+        s2_obs = np.any(y_cur > 0.0, axis=0)
+        y_cur = apply_stage2_multirel_regularization(
+            y_cur,
+            dag_m,
+            CANONICAL_WEIGHT_PROFILES["W_wide"],
+            mode="bidir",
+            gamma=gamma,
+            cascade=True,
+            observed_mask=s2_obs,
+        )
+        applied_s2 = True
+
+    results: dict[str, tuple[list[str], list[str], np.ndarray]] = {}
+    for t_u in go_tasks:
+        c0, c1 = task_slices[t_u]
+        modeled_terms, extra_anc = modeled_and_extra[t_u]
+        results[t_u] = (
+            [*modeled_terms, *extra_anc],
+            extra_anc,
+            np.clip(y_cur[:, c0:c1], np.float32(0.0), np.float32(1.0)),
+        )
+
+    return results, {
+        "applied_deeploc_cc": applied_dl_cc,
+        "applied_stage2_multirel": applied_s2,
+        "go_obo_used": str(go_obo_p) if applied_s2 else None,
+        "self_trust_terms_used": int(
+            sum(1 for t in go_tasks for m in modeled_and_extra[t][0] if class_quality_map and m in class_quality_map)
+        ),
+    }
+
+
 def evaluate_predictions_filtered_fast(
     y_pred: np.ndarray,
     labels: list[str],
@@ -1470,6 +1641,8 @@ def evaluate_predictions_filtered_fast(
     yc = y_eval_cafa[:, valid_col_mask]
     yo = y_eval_owa[:, valid_col_mask]
     w = weights[valid_col_mask]
+
+    from proteo_prism.custom_statistics import get_sorting_score
 
     cwa_auprc = _fast_macro_cwa_auprc(yc, yp)
     owa_auprc = _fast_nan_macro_owa_auprc(yo, yp, w)

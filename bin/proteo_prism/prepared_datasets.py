@@ -27,6 +27,7 @@ import numpy as np
 import polars as pl
 
 from proteo_prism.gene_ontology import (
+    STRICT_BACKBONE_RELATIONS,
     create_ontology_dictionaries,
     create_ontology_dictionaries_full,
 )
@@ -429,7 +430,20 @@ def prepare_target_parquets(
                 continue
             c_dir = out_base / c["cluster_id"]
             if (c_dir / "meta.json").exists() and not overwrite:
-                print(f"[skip] Target matrices for {c['cluster_id']} already exist at {c_dir}")
+                try:
+                    old_rels = json.loads((c_dir / "meta.json").read_text(encoding="utf-8")).get(
+                        "go_expansion_relations"
+                    )
+                except Exception:
+                    old_rels = None
+                if old_rels != sorted(STRICT_BACKBONE_RELATIONS):
+                    print(
+                        f"[WARNING] Targets of {c['cluster_id']} at {c_dir} were expanded with legacy "
+                        f"go-basic relations (not only is_a/part_of). Kept untouched; regenerate with "
+                        f"overwrite=True (or use a new clustering/split dir) for a strict backbone."
+                    )
+                else:
+                    print(f"[skip] Target matrices for {c['cluster_id']} already exist at {c_dir}")
                 continue
             missing_c.append(c)
         if missing_c:
@@ -437,9 +451,13 @@ def prepare_target_parquets(
 
     if to_prepare_by_ont:
         print("Loading GO ontology dictionaries for target matrix expansion ...")
-        _, children_dict_direct = create_ontology_dictionaries(str(data_dir / "go-basic.obo"))
+        # Only is_a / part_of may shape y_cwa / y_owa / y_soft (other go-basic relations are
+        # reserved for post-processing).
+        _, children_dict_direct = create_ontology_dictionaries(
+            str(data_dir / "go-basic.obo"), relations=STRICT_BACKBONE_RELATIONS
+        )
         parents_dict_full, children_dict_full, _ = create_ontology_dictionaries_full(
-            str(data_dir / "go-basic.obo")
+            str(data_dir / "go-basic.obo"), relations=STRICT_BACKBONE_RELATIONS
         )
 
         for ont_lower, cluster_list in to_prepare_by_ont.items():
@@ -523,6 +541,7 @@ def prepare_target_parquets(
                         if k_stat in c
                     },
                     "soft_labeling": soft_cfg,
+                    "go_expansion_relations": sorted(STRICT_BACKBONE_RELATIONS),
                 }
                 (c_dir / "meta.json").write_text(
                     json.dumps(meta, indent=2) + "\n", encoding="utf-8"

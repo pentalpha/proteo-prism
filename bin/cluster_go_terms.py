@@ -25,6 +25,7 @@ if hasattr(sys.stdout, "reconfigure"):
 from compute_ia import compute_go_ia
 from proteo_prism.clustering import GOCluster, build_ontology_clusters
 from proteo_prism.gene_ontology import (
+    STRICT_BACKBONE_RELATIONS,
     create_ontology_dictionaries,
     create_ontology_dictionaries_full,
 )
@@ -214,8 +215,13 @@ def run_clustering(
     if resolved_split_parquet is not None and resolved_split_parquet.exists():
         print(f"Loading protein split from {resolved_split_parquet} for 6-partition all-NaN Y metrics ...")
         splits_df = pl.read_parquet(resolved_split_parquet, columns=["id", "split_label"])
-        _, children_dict_direct = create_ontology_dictionaries(str(obo_path))
-        parents_dict_full, children_dict_full, _ = create_ontology_dictionaries_full(str(obo_path))
+        # Target expansion must only use is_a / part_of (other relations are post-processing only)
+        _, children_dict_direct = create_ontology_dictionaries(
+            str(obo_path), relations=STRICT_BACKBONE_RELATIONS
+        )
+        parents_dict_full, children_dict_full, _ = create_ontology_dictionaries_full(
+            str(obo_path), relations=STRICT_BACKBONE_RELATIONS
+        )
 
     out_dir = output_dir or (
         PROJECT_ROOT / "outputs" / "go_clusterings" / f"clustering-{min_proteins}-{min_cluster_size}-{max_cluster_size}"
