@@ -686,6 +686,7 @@ def run_phase2_experiment(
     save_models: bool = True,
     export_onnx: bool = False,
     remove_joblib_after_onnx: bool = False,
+    export_compact: bool = False,
     seed: int = 1337,
 ) -> tuple[Path, Path]:
     if n_rounds not in (1, 2, 3):
@@ -1758,6 +1759,19 @@ def run_phase2_experiment(
             }
             stats_payload["finished_at"] = datetime.now().isoformat(timespec="seconds")
             atomic_write_json(stats_json_path, stats_payload)
+        if export_compact and n_rounds == 3:
+            from pyboost_compact import export_experiment_to_pbz
+
+            compact_summary = export_experiment_to_pbz(
+                experiment_dir=exp_dir,
+                output_dir=exp_dir / "compact_models",
+                precision=compact_precision,
+                workers=os.cpu_count() or 8,
+                overwrite=False,
+                verify=True,
+                remove_joblib_after_export=remove_joblib_after_compact,
+            )
+            stats_payload["compact_export"] = {"enabled": True, **compact_summary}
 
         print(f"\nSaved mandatory stats.json -> {stats_json_path}")
         print(f"Saved optimization trials table ({n_trial_rows} rows) -> {tsv_p}")
@@ -1828,6 +1842,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--export-onnx", action="store_true", default=False)
     parser.add_argument("--remove-joblib-after-onnx", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--export-compact", action="store_true", default=False)
+    parser.add_argument("--compact-precision", type="str", default="float16")
+    parser.add_argument("--remove-joblib-after-compact", action="store_true", default=False)
     return parser.parse_args()
 
 

@@ -48,7 +48,8 @@ EXPERIMENT_TYPE="${EXPERIMENT_TYPE:-phase2_npad_${MIN_CLUSTER_SIZE}_${MAX_CLUSTE
 CHECK_INTERVAL_SEC="${CHECK_INTERVAL_SEC:-60}"
 RETRY_COOLDOWN_SEC="${RETRY_COOLDOWN_SEC:-120}"
 OFFLOAD_CPU_STEPS="${OFFLOAD_CPU_STEPS:-1}"
-EXPORT_ONNX="${EXPORT_ONNX:-1}"
+EXPORT_ONNX="${EXPORT_ONNX:-0}"
+EXPORT_COMPACT=${EXPORT_COMPACT:-1}
 
 # shellcheck disable=SC2206
 TASKS_ARR=(${PLANNED_TASKS:-MF BP CC DEEPLOC})
@@ -79,6 +80,9 @@ if [[ "${OFFLOAD_CPU_STEPS}" == "1" ]]; then
 fi
 if [[ "${EXPORT_ONNX}" == "1" && "${N_ROUNDS}" == "3" ]]; then
     CMD+=(--export-onnx)
+fi
+if [[ "${EXPORT_COMPACT}" == "1" && "${N_ROUNDS}" == "3" ]]; then
+    CMD+=(--export-compact)
 fi
 if [[ -n "${EXPERIMENT_DIR:-}" ]]; then
     CMD+=(--experiment-dir "${EXPERIMENT_DIR}")

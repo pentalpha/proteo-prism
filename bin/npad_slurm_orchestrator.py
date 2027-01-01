@@ -706,6 +706,9 @@ def run_orchestrator_loop(
                     save_models=cfg.save_models,
                     export_onnx=cfg.export_onnx,
                     remove_joblib_after_onnx=cfg.remove_joblib_after_onnx,
+                    export_compact=cfg.export_compact,
+                    remove_joblib_after_onnx=cfg.remove_joblib_after_compact,
+
                 )
             print("✅ Experimento finalizado com sucesso (stats.json, figuras e relatório prontos)!\n")
             return True
@@ -844,6 +847,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--user", type=str, default=os.environ.get("USER", "pdaasobrinho"))
     parser.add_argument("--dry-run", action="store_true", default=False, help="Prepare/inspect experiment and print sbatch commands without submitting")
     parser.add_argument("--max-cycles", type=int, default=None, help="Optional maximum polling cycles before exiting")
+    parser.add_argument("--export-compact", action="store_true", default=False)
+    parser.add_argument("--remove-joblib-after-compact", action="store_true", default=False)
+    
     return parser.parse_args()
 
 
