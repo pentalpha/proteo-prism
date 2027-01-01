@@ -1889,6 +1889,18 @@ class _SplitONNXRunner:
             dtype=np.float32,
         )
 
+class _SplitPBZRunner:
+    """Drop-in CPU runner for a single compact `.pbz` fold (same `.run()` API as `_SplitONNXRunner`)."""
+
+    def __init__(self, pbz_path: Path, n_threads: int | None = None) -> None:
+        from pyboost_compact import load_compact_fold
+
+        self.pbz_path = Path(pbz_path)
+        self._n_threads = n_threads
+        self._fold = load_compact_fold(self.pbz_path)
+
+    def run(self, x_chunk: np.ndarray) -> np.ndarray:
+        return self._fold.predict(np.asarray(x_chunk, dtype=np.float32))
 
 class ONNXClusterMetaModel:
     """
@@ -1962,20 +1974,20 @@ class ONNXClusterMetaModel:
         self._n_threads = n_threads
         self._providers = providers
         self._prefer_pyboost_wrapper = prefer_pyboost_wrapper
-        self._runners: list[tuple[int, _SplitONNXRunner]] = []
+        self._runners: list[tuple[int, _SplitONNXRunner | _SplitPBZRunner]] = []
 
-        # Confirm all ONNX files exist upfront (and optionally verify SHA-256 integrity)
+        # Confirm all split model files exist upfront (ONNX or compact PBZ)
         for m in self.members:
-            onnx_file = self.model_dir / str(m["onnx_file"])
-            if not onnx_file.exists():
+            split_file = self._member_file(m)
+            if not split_file.exists():
                 raise FileNotFoundError(
-                    f"Missing split ONNX file '{onnx_file}' required by {self.cluster_id}"
+                    f"Missing split model file '{split_file}' required by {self.cluster_id}"
                 )
             if verify_checksums and m.get("sha256"):
-                actual_sha = _sha256_file(onnx_file)
+                actual_sha = _sha256_file(split_file)
                 if actual_sha != m["sha256"]:
                     raise ValueError(
-                        f"SHA-256 mismatch on {onnx_file}: expected {m['sha256']}, got {actual_sha}"
+                        f"SHA-256 mismatch on {split_file}: expected {m['sha256']}, got {actual_sha}"
                     )
 
         if not lazy:
@@ -2000,23 +2012,33 @@ class ONNXClusterMetaModel:
             return "unloaded"
         return self._runners[0][1].backend_name
 
+    def _member_file(self, m: dict[str, Any]) -> Path:
+        fname = m.get("pbz_file") or m.get("file") or m.get("onnx_file")
+        if not fname:
+            raise KeyError(f"Ensemble member missing file key: {m}")
+        return self.model_dir / str(fname)
+
+    def _build_split_runner(self, m: dict[str, Any]) -> _SplitONNXRunner | _SplitPBZRunner:
+        model_path = self._member_file(m)
+        if model_path.suffix.lower() == ".pbz":
+            return _SplitPBZRunner(pbz_path=model_path, n_threads=self._n_threads)
+        return _SplitONNXRunner(
+            onnx_path=model_path,
+            input_name=self.input_tensor_name,
+            output_name=self.output_tensor_name,
+            n_threads=self._n_threads,
+            providers=self._providers,
+            prefer_pyboost_wrapper=self._prefer_pyboost_wrapper,
+        )
+
     def load_sessions(self) -> "ONNXClusterMetaModel":
-        """Initialize CPU ONNX Runtime sessions for all splits if not already loaded."""
+        """Initialize CPU runners (ONNX or PBZ) for all splits if not already loaded."""
         if self.is_loaded:
             return self
         self._runners = []
         for m in self.members:
             fold_k = int(m["fold"])
-            onnx_path = self.model_dir / str(m["onnx_file"])
-            runner = _SplitONNXRunner(
-                onnx_path=onnx_path,
-                input_name=self.input_tensor_name,
-                output_name=self.output_tensor_name,
-                n_threads=self._n_threads,
-                providers=self._providers,
-                prefer_pyboost_wrapper=self._prefer_pyboost_wrapper,
-            )
-            self._runners.append((fold_k, runner))
+            self._runners.append((fold_k, self._build_split_runner(m)))
         return self
 
     def unload_sessions(self) -> None:
@@ -2167,15 +2189,7 @@ class ONNXClusterMetaModel:
             ens_acc = np.zeros((n_rows, self.n_targets), dtype=np.float64)
             for w_k, m in zip(norm_weights, self.members):
                 fold_k = int(m["fold"])
-                onnx_path = self.model_dir / str(m["onnx_file"])
-                runner = _SplitONNXRunner(
-                    onnx_path=onnx_path,
-                    input_name=self.input_tensor_name,
-                    output_name=self.output_tensor_name,
-                    n_threads=self._n_threads,
-                    providers=self._providers,
-                    prefer_pyboost_wrapper=self._prefer_pyboost_wrapper,
-                )
+                runner = self._build_split_runner(m)
                 for start in range(0, n_rows, step):
                     end = min(n_rows, start + step)
                     split_pred = self._postprocess_split_output(runner.run(x_mat[start:end]))
@@ -2405,7 +2419,14 @@ class ONNXExperimentMetaModels:
                 [
                     d
                     for d in self.root_dir.iterdir()
-                    if d.is_dir() and ((d / "metadata.json").exists() or any(_FOLD_ONNX_RE.match(f.name) for f in d.iterdir() if f.is_file()))
+                    if d.is_dir() and (
+                        (d / "metadata.json").exists()
+                        or any(
+                            _FOLD_ONNX_RE.match(f.name) or f.name.endswith(".pbz")
+                            for f in d.iterdir()
+                            if f.is_file()
+                        )
+                    )
                 ],
                 key=lambda p: p.name,
             )

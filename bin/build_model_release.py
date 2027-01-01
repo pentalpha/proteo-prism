@@ -7,15 +7,14 @@ Copies ONLY the minimal canonical Python files required for CPU inference from `
 (zero duplicated source files in the repository, zero training or analysis scripts in
 the release), together with:
   - `env/environment.yml` (Conda) & `env/requirements.txt` (pip, CPU PyTorch wheels)
-  - `bin/predict.py` + minimal `bin/proteo_prism/` inference modules
+  - `bin/predict.py`, `bin/pyboost_compact.py` + minimal `bin/proteo_prism/` inference modules
   - `models/interpro_autoencoder/` & `models/taxid_autoencoder/`
   - `models/plm/<plm_tag>/` (`esm2_150` for Proteo Prism Base; `ankh2_large` for Large)
-  - `models/onnx_models/` (converted ONNX cluster meta-models)
+  - `models/compact_models/` (`.pbz`) or `models/onnx_models/` (`.onnx`)
   - `refs/` (`best_poolings.json`, `best_extra_features.json`, `physic_features_bins.json`,
     `go-basic.obo`, compact `taxid_lineages.parquet`, and per-class `class_scores.tsv`)
   - `examples/` (`proteins.fasta`, `interproscan.tsv`, `interpro_terms.tsv`, `taxids.tsv`)
-  - `README.md` (copied from repository README + release quickstart instructions) &
-    `release_manifest.json`
+  - `README.md` (release quickstart) + `PROJECT_README.md` + `release_manifest.json`
 """
 from __future__ import annotations
 
@@ -23,7 +22,6 @@ import argparse
 from datetime import datetime, timezone
 import gzip
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -72,6 +70,7 @@ from proteo_prism.prepared_datasets import (
 # Exact minimal list of canonical inference Python files copied verbatim from `bin/`
 RELEASE_CANONICAL_BIN_FILES: tuple[str, ...] = (
     "predict.py",
+    "pyboost_compact.py",
     "proteo_prism/__init__.py",
     "proteo_prism/inference_pipeline.py",
     "proteo_prism/plm_cpu_runner.py",
@@ -93,12 +92,67 @@ RELEASE_LINE_PLMS: dict[str, tuple[str, str]] = {
 
 EXAMPLE_PROTEIN_IDS: tuple[str, ...] = ("P04637", "P38398", "Q97E66")
 
+_METRIC_KEYS: tuple[str, ...] = (
+    "OWA MCC", "OWA AUPRC", "OWA Fmax", "OWA Score",
+    "CWA MCC", "CWA AUPRC", "CWA Fmax", "CWA Score",
+    "Overall Score",
+)
+
+
+# ---------------------------------------------------------------------------
+# Low-level utilities (top-level only, no nested helper definitions)
+# ---------------------------------------------------------------------------
+
 
 def _extract_array_col(df: pl.DataFrame, col_name: str) -> np.ndarray:
     s = df[col_name]
     if isinstance(s.dtype, pl.Array):
         return np.ascontiguousarray(s.to_numpy(), dtype=np.float32)
     return np.ascontiguousarray(np.stack(s.to_list()), dtype=np.float32)
+
+
+def _mean_metric_dicts(dicts: list[dict[str, Any]]) -> dict[str, Any]:
+    valid = [d for d in dicts if d]
+    if not valid:
+        return {}
+    if len(valid) == 1:
+        return valid[0]
+    out: dict[str, Any] = {}
+    for k in _METRIC_KEYS:
+        vals = [float(d[k]) for d in valid if d.get(k) is not None]
+        out[k] = round(float(np.mean(vals)), 6) if vals else None
+    return out
+
+
+def _copy_or_link_file(src: Path, dst: Path, *, link_models: bool = False) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    if link_models:
+        try:
+            os.link(src, dst)
+            return
+        except OSError:
+            pass
+    shutil.copy2(src, dst)
+
+
+def _infer_task_from_cluster_id(cluster_id: str) -> str:
+    low = cluster_id.lower()
+    if low.startswith("mf"):
+        return "MF"
+    if low.startswith("bp"):
+        return "BP"
+    if low.startswith("cc"):
+        return "CC"
+    if low.startswith("deeploc"):
+        return "DEEPLOC"
+    raise ValueError(f"Cannot infer task from cluster_id={cluster_id!r}")
+
+
+# ---------------------------------------------------------------------------
+# Cluster selection & model packaging (PBZ / ONNX)
+# ---------------------------------------------------------------------------
 
 
 def _select_clusters_for_release(
@@ -136,7 +190,6 @@ def _select_clusters_for_release(
         ).is_file():
             continue
         total_bytes = sum(f.stat().st_size for f in joblibs)
-        # Prefer full 5-fold clusters first, then moderate footprint so test releases stay compact
         fold_penalty = 0 if len(joblibs) >= 5 else 1
         by_task[prefix].append((fold_penalty * 10**15 + total_bytes, cid))
 
@@ -146,7 +199,6 @@ def _select_clusters_for_release(
             continue
         ranked = [cid for _, cid in sorted(by_task[t_name])]
         if max_clusters_per_task is not None and max_clusters_per_task > 0:
-            # Avoid degenerate near-empty stub joblibs (<1 MB total across 5 folds) when choosing 1 representative
             non_tiny = [
                 cid
                 for sz, cid in sorted(by_task[t_name])
@@ -161,15 +213,15 @@ def _select_clusters_for_release(
     return selected
 
 
-def _enrich_onnx_provenance_from_cluster_summaries(
+def _enrich_model_provenance_from_cluster_summaries(
     experiment_dir: Path,
-    onnx_out_dir: Path,
+    models_out_dir: Path,
     cluster_ids: list[str],
 ) -> None:
     val_dir = experiment_dir / "validation_metrics"
     for cid in cluster_ids:
         summary_p = val_dir / f"{cid}_cluster_summary.json"
-        meta_p = onnx_out_dir / cid / "metadata.json"
+        meta_p = models_out_dir / cid / "metadata.json"
         if not summary_p.is_file() or not meta_p.is_file():
             continue
         csum = json.loads(summary_p.read_text(encoding="utf-8"))
@@ -183,9 +235,204 @@ def _enrich_onnx_provenance_from_cluster_summaries(
         meta_p.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _prepare_compact_models_for_release(
+    experiment_dir: Path,
+    compact_out: Path,
+    selected_clusters: list[str],
+    *,
+    plm_tag: str,
+    plm_hf_repo: str,
+    data_dir: Path,
+    obo_path: Path,
+    precision: str = "float16",
+    link_models: bool = False,
+) -> dict[str, Any]:
+    """Copy/link `.pbz` clusters into `<release_dir>/models/compact_models/` and write metadata."""
+    from pyboost_compact import export_experiment_to_pbz, load_compact_fold
+
+    compact_out.mkdir(parents=True, exist_ok=True)
+    reuse_src = experiment_dir / "compact_models"
+
+    missing = [
+        cid for cid in selected_clusters
+        if not (reuse_src / cid).is_dir() or not any((reuse_src / cid).glob("fold_*.pbz"))
+    ]
+    if missing:
+        export_experiment_to_pbz(
+            experiment_dir=experiment_dir,
+            output_dir=reuse_src,
+            clusters=missing,
+            precision=precision,
+            workers=max(1, min(16, os.cpu_count() or 4)),
+            overwrite=False,
+            verify=False,
+        )
+
+    exp_cfg_p = experiment_dir / "experiment_config.json"
+    exp_cfg = json.loads(exp_cfg_p.read_text(encoding="utf-8")) if exp_cfg_p.is_file() else {}
+    sig = exp_cfg.get("signature") or {}
+    refs_dir = data_dir / "refs"
+    best_poolings = (
+        json.loads((refs_dir / "best_poolings.json").read_text(encoding="utf-8"))
+        if (refs_dir / "best_poolings.json").is_file()
+        else {"MF": ["parti", "std", "max"], "DEEPLOC": ["parti", "std", "max"], "CC": ["parti"], "BP": ["parti"]}
+    )
+    extra_by_task = sig.get("extra_features_by_task") or (
+        json.loads((refs_dir / "best_extra_features.json").read_text(encoding="utf-8"))
+        if (refs_dir / "best_extra_features.json").is_file()
+        else {"MF": ["interpro", "taxid"], "BP": ["interpro", "taxid"], "CC": ["interpro", "taxid", "physic_core6_5bins"], "DEEPLOC": []}
+    )
+    ia_weights = load_go_ia_dict(data_dir / "go_ia.tsv") if (data_dir / "go_ia.tsv").is_file() else {}
+    go_graph = _load_obo_cached(obo_path) if obo_path.is_file() else None
+    go_names = (
+        {str(nid): str(nd["name"]) for nid, nd in go_graph.nodes(data=True) if "name" in nd}
+        if go_graph is not None else {}
+    )
+
+    val_dir = experiment_dir / "validation_metrics"
+    manifest_clusters: list[dict[str, Any]] = []
+    tasks_seen: set[str] = set()
+
+    for cid in selected_clusters:
+        src_c = reuse_src / cid
+        dst_c = compact_out / cid
+        if dst_c.exists():
+            shutil.rmtree(dst_c)
+        dst_c.mkdir(parents=True, exist_ok=True)
+
+        pbz_files = sorted(src_c.glob("fold_*.pbz"))
+        if not pbz_files:
+            raise FileNotFoundError(f"No fold_*.pbz files found for cluster {cid} in {src_c}")
+
+        for f in pbz_files:
+            _copy_or_link_file(f, dst_c / f.name, link_models=link_models)
+        for aux in ("targets.txt", "targets.tsv", "metadata.json"):
+            if (src_c / aux).is_file():
+                shutil.copy2(src_c / aux, dst_c / aux)
+
+        task = _infer_task_from_cluster_id(cid)
+        tasks_seen.add(task)
+
+        if not (dst_c / "metadata.json").is_file():
+            fold0 = load_compact_fold(dst_c / pbz_files[0].name)
+            n_feats = fold0.n_features
+            n_outputs = fold0.n_outputs
+            del fold0
+
+            target_labels: list[str] = []
+            if (dst_c / "targets.txt").is_file():
+                target_labels = [
+                    ln.strip() for ln in (dst_c / "targets.txt").read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+            if not target_labels and (val_dir / f"{cid}_cluster_summary.json").is_file():
+                csum = json.loads((val_dir / f"{cid}_cluster_summary.json").read_text(encoding="utf-8"))
+                target_labels = list(csum.get("target_labels") or csum.get("targets") or [])
+            if len(target_labels) != n_outputs:
+                target_labels = [f"target_{i:03d}" for i in range(n_outputs)]
+
+            if not (dst_c / "targets.txt").is_file():
+                (dst_c / "targets.txt").write_text("\n".join(target_labels) + "\n", encoding="utf-8")
+
+            if not (dst_c / "targets.tsv").is_file():
+                lines = ["col_idx\ttarget_id\tname\tia_weight\tontology"]
+                for i, tid in enumerate(target_labels):
+                    lines.append(f"{i}\t{tid}\t{go_names.get(tid, '')}\t{ia_weights.get(tid, 1.0)}\t{task}")
+                (dst_c / "targets.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            meta = {
+                "cluster_id": cid,
+                "task": task,
+                "model_format": "pbz",
+                "input_spec": {
+                    "feature_dim": n_feats,
+                    "plm_model": plm_hf_repo,
+                    "plm_tag": plm_tag,
+                    "poolings": list(best_poolings.get(task, ["parti"])),
+                    "extra_features": list(extra_by_task.get(task, [])),
+                },
+                "output_spec": {
+                    "n_targets": n_outputs,
+                    "target_labels": target_labels,
+                    "target_names": {tid: go_names.get(tid, "") for tid in target_labels},
+                    "target_weights": [float(ia_weights.get(tid, 1.0)) for tid in target_labels],
+                    "python_postprocess": {},
+                },
+                "ensemble": {
+                    "format": "pbz",
+                    "precision": precision,
+                    "aggregation": "mean",
+                    "members": [{"file": f.name, "fold": idx} for idx, f in enumerate(pbz_files)],
+                },
+                "training_provenance": {},
+            }
+            (dst_c / "metadata.json").write_text(
+                json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+
+        manifest_clusters.append({"cluster_id": cid, "relative_dir": cid, "task": task})
+
+    manifest = {
+        "model_format": "pbz",
+        "precision": precision,
+        "source_experiment": experiment_dir.name,
+        "tasks": sorted(tasks_seen),
+        "n_clusters": len(manifest_clusters),
+        "clusters": manifest_clusters,
+    }
+    (compact_out / "experiment_manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+def _prepare_onnx_models_for_release(
+    experiment_dir: Path,
+    onnx_out: Path,
+    selected_clusters: list[str],
+    *,
+    data_dir: Path,
+    obo_path: Path,
+) -> dict[str, Any]:
+    """Reuse pre-exported ONNX clusters or convert from `.joblib` into `<release_dir>/models/onnx_models/`."""
+    reuse_src = experiment_dir / "onnx_models"
+    if (reuse_src / "experiment_manifest.json").is_file() and all(
+        (reuse_src / cid / "metadata.json").is_file() for cid in selected_clusters
+    ):
+        onnx_out.mkdir(parents=True, exist_ok=True)
+        for cid in selected_clusters:
+            dst_c = onnx_out / cid
+            if dst_c.exists():
+                shutil.rmtree(dst_c)
+            shutil.copytree(reuse_src / cid, dst_c)
+        manifest = json.loads((reuse_src / "experiment_manifest.json").read_text(encoding="utf-8"))
+        print(
+            f"[4/6] Reused {len(selected_clusters)} pre-exported ONNX meta-model(s) from {reuse_src} -> {onnx_out}",
+            flush=True,
+        )
+        return manifest
+
+    _, manifest = convert_experiment_to_onnx(
+        experiment_dir=experiment_dir,
+        output_dir=onnx_out,
+        data_dir=data_dir,
+        obo_path=obo_path,
+        clusters_filter=selected_clusters,
+        verify=False,
+        overwrite=False,
+    )
+    print(f"[4/6] Converted {len(selected_clusters)} ONNX cluster meta-model(s) -> {onnx_out}", flush=True)
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# Class benchmark scores, env definitions, examples & README
+# ---------------------------------------------------------------------------
+
+
 def _compute_release_class_scores_tsv(
     experiment_dir: Path,
-    onnx_models_dir: Path,
+    models_dir: Path,
     cluster_ids: list[str],
     data_dir: Path,
     obo_path: Path,
@@ -206,7 +453,6 @@ def _compute_release_class_scores_tsv(
         else (json.loads(stats_p.read_text(encoding="utf-8")) if stats_p.is_file() else {})
     )
     split_name = str(cfg_obj.get("split_name", "protein_split-test_perc=0.08-splits=5-2026-12-03"))
-    clustering_name = str(cfg_obj.get("clustering_name", "clustering-40-24-48"))
     preds_dir = experiment_dir / "predictions"
     val_metrics_dir = experiment_dir / "validation_metrics"
     targets_root = PROJECT_ROOT / "outputs" / "prepared_targets" / split_name
@@ -222,31 +468,13 @@ def _compute_release_class_scores_tsv(
     _, children_direct = create_ontology_dictionaries(str(obo_path))
     parents_full, children_full, _ = create_ontology_dictionaries_full(str(obo_path))
 
-    # Group clusters by task & load raw summary fallbacks
     clusters_by_task: dict[str, list[str]] = {}
     summary_test_by_cid: dict[str, dict[str, Any]] = {}
     summary_oof_by_cid: dict[str, dict[str, Any]] = {}
     term_names_by_code: dict[str, str] = dict(go_names)
 
-    def _mean_metric_dicts(dicts: list[dict[str, Any]]) -> dict[str, Any]:
-        valid = [d for d in dicts if d]
-        if not valid:
-            return {}
-        if len(valid) == 1:
-            return valid[0]
-        keys = (
-            "OWA MCC", "OWA AUPRC", "OWA Fmax", "OWA Score",
-            "CWA MCC", "CWA AUPRC", "CWA Fmax", "CWA Score",
-            "Overall Score",
-        )
-        out: dict[str, Any] = {}
-        for k in keys:
-            vals = [float(d[k]) for d in valid if d.get(k) is not None]
-            out[k] = round(float(np.mean(vals)), 6) if vals else None
-        return out
-
     for cid in cluster_ids:
-        meta = json.loads((onnx_models_dir / cid / "metadata.json").read_text(encoding="utf-8"))
+        meta = json.loads((models_dir / cid / "metadata.json").read_text(encoding="utf-8"))
         t_name = str(meta["task"]).upper()
         clusters_by_task.setdefault(t_name, []).append(cid)
         tnames = (meta.get("output_spec") or {}).get("target_names") or {}
@@ -265,8 +493,6 @@ def _compute_release_class_scores_tsv(
         summary_test_by_cid[cid] = dict(te_s)
         summary_oof_by_cid[cid] = dict(va_s)
 
-    # Reuse experiment-level `<exp_dir>/class_test_scores.tsv` for modeled terms whenever
-    # the release includes the exact same cluster set and propagation method (`max_up` / `DEEPLOC`).
     exp_class_scores_by_task: dict[str, dict[str, dict[str, Any]]] = {}
     exp_scores_tsv = experiment_dir / "class_test_scores.tsv"
     exp_scores_meta = experiment_dir / "class_test_scores_meta.json"
@@ -289,7 +515,6 @@ def _compute_release_class_scores_tsv(
     rows: list[dict[str, Any]] = []
 
     for task_name, task_cids in sorted(clusters_by_task.items()):
-        # Gather raw Test and OOF Validation predictions across the release's clusters for this task
         modeled_terms: list[str] = []
         term_to_cid: dict[str, str] = {}
         cid_to_col_indices: dict[str, list[int]] = {cid: [] for cid in task_cids}
@@ -301,7 +526,7 @@ def _compute_release_class_scores_tsv(
         can_eval_val = True
 
         for cid in task_cids:
-            meta = json.loads((onnx_models_dir / cid / "metadata.json").read_text(encoding="utf-8"))
+            meta = json.loads((models_dir / cid / "metadata.json").read_text(encoding="utf-8"))
             c_terms = [str(x) for x in meta["output_spec"]["target_labels"]]
             keep_local_idx: list[int] = []
             for j, t_code in enumerate(c_terms):
@@ -376,8 +601,6 @@ def _compute_release_class_scores_tsv(
         cluster_test_eval: dict[str, dict[str, Any]] = {cid: dict(summary_test_by_cid.get(cid, {})) for cid in task_cids}
         cluster_oof_eval: dict[str, dict[str, Any]] = {cid: dict(summary_oof_by_cid.get(cid, {})) for cid in task_cids}
 
-        # Per-class calibration in class_scores.tsv uses pure_minmax_triple when
-        # default inference method is stage2_integrative (avoids circularity with self_trust).
         calib_method = "pure_minmax_triple" if propagation_method == "stage2_integrative" else propagation_method
         if can_eval_test and test_ids_ref and test_blocks:
             y_te_raw = np.hstack(test_blocks)
@@ -425,7 +648,6 @@ def _compute_release_class_scores_tsv(
                     y_pred_eval, all_terms, y_cwa_eval, y_owa_eval, ia_weights, min_positives=min_positives
                 )
                 test_metrics_by_term = {d["term"]: d for d in res_te}
-                # Compute cluster-level Test metrics directly on the hierarchically propagated predictions
                 for cid in task_cids:
                     c_idx = cid_to_col_indices[cid]
                     if not c_idx:
@@ -443,7 +665,6 @@ def _compute_release_class_scores_tsv(
                     if c_eval.get("OWA Score") is not None and c_eval.get("CWA Score") is not None:
                         cluster_test_eval[cid] = c_eval
 
-        # Expand Validation OOF ONLY when >= 1 class is not represented enough on the Test set (`CWA Score is None`)
         needs_val_fallback = any(
             (test_metrics_by_term.get(t) or {}).get("CWA Score") is None
             for t in all_terms
@@ -452,9 +673,9 @@ def _compute_release_class_scores_tsv(
             y_va_raw = np.hstack(val_blocks)
             if extra_ancestors:
                 y_va_in = np.hstack([y_va_raw, np.zeros((len(val_ids_ref), len(extra_ancestors)), dtype=np.float32)])
-                y_va_prop = apply_hierarchical_method(y_va_in, propagation_method, dag, observed_mask=obs_mask)
-            elif dag is not None and propagation_method != "raw":
-                y_va_prop = apply_hierarchical_method(y_va_raw, propagation_method, dag)
+                y_va_prop = apply_hierarchical_method(y_va_in, calib_method, dag, observed_mask=obs_mask)
+            elif dag is not None and calib_method != "raw":
+                y_va_prop = apply_hierarchical_method(y_va_raw, calib_method, dag)
             else:
                 y_va_prop = y_va_raw
 
@@ -599,7 +820,6 @@ def _write_env_definitions(env_out_dir: Path, cpu_env_prefix: Path) -> None:
             s = ln.strip()
             if not s or s.startswith(("pip==", "setuptools==", "wheel==")):
                 continue
-            # Strip `+cpu` local build tag for standard pip `--extra-index-url` resolution while keeping exact version
             s_clean = re.sub(r"\+cpu$", "", s)
             frozen_lines.append(s_clean)
 
@@ -672,7 +892,6 @@ def _write_small_input_examples(examples_dir: Path, data_dir: Path) -> None:
             fasta_lines.append(seq[start : start + 60])
     (examples_dir / "proteins.fasta").write_text("\n".join(fasta_lines) + "\n", encoding="utf-8")
 
-    # 2-col `ids\tterms` InterPro example + raw 15-col InterProScan TSV example
     df_ipr = (
         pl.scan_csv(ipr_tsv, separator="\t", infer_schema_length=0, quote_char=None)
         .filter(pl.col("ids").is_in(list(EXAMPLE_PROTEIN_IDS)))
@@ -714,14 +933,27 @@ def _write_release_readme(
     plm_tag: str,
     cluster_ids: list[str],
     repo_readme_path: Path,
+    *,
+    model_format: str = "onnx",
+    models_subdir: str = "models/onnx_models",
 ) -> None:
     """
     Write `<release_dir>/README.md` with self-contained setup & `bin/predict.py`
-    instructions, and copy the repository `README.md` into `PROJECT_README.md`
-    (or append project overview) so all documentation is preserved.
+    instructions, and copy the repository `README.md` into `PROJECT_README.md`.
     """
     if repo_readme_path.is_file():
         shutil.copy2(repo_readme_path, release_dir / "PROJECT_README.md")
+
+    fmt_desc = (
+        "Compact `.pbz` (float16 + zstd) Py-Boost cluster meta-models"
+        if model_format == "pbz"
+        else "Converted ONNX cluster meta-models"
+    )
+    cluster_preview = (
+        f"{len(cluster_ids)} clusters"
+        if len(cluster_ids) > 12
+        else ", ".join(cluster_ids)
+    )
 
     readme_md = f"""# {release_title} (`{release_name}`)
 
@@ -729,12 +961,13 @@ Self-contained CPU inference release of **Proteo-PRISM** for automated protein f
 
 ## Contents
 
-- `bin/predict.py` — Central CPU preprocessing, ONNX prediction, and GO hierarchical propagation CLI
+- `bin/predict.py` — Central CPU preprocessing, model prediction, and GO hierarchical propagation CLI
+- `bin/pyboost_compact.py` — Compact `.pbz` fold loader and CPU inference engine
 - `bin/proteo_prism/` — Minimal inference-only Python modules (no training or analysis code)
 - `env/environment.yml` & `env/requirements.txt` — Conda and pip CPU environment definitions (`pprism_cpu`)
 - `models/plm/{plm_tag}/` — Bundled Protein Language Model encoder
 - `models/interpro_autoencoder/` & `models/taxid_autoencoder/` — Biological context autoencoders
-- `models/onnx_models/` — Converted ONNX cluster meta-models (`{", ".join(cluster_ids)}`)
+- `{models_subdir}/` — {fmt_desc} (`{cluster_preview}`)
 - `refs/` — Frozen physicochemical quantile bin edges (`physic_features_bins.json`), GO DAG (`go-basic.obo`), Taxallnomy lineage lookup (`taxid_lineages.parquet`), feature configs (`best_poolings.json`, `best_extra_features.json`), and per-class benchmark scores (`class_scores.tsv`)
 - `examples/` — Small example inputs (`proteins.fasta`, `interproscan.tsv`, `interpro_terms.tsv`, `taxids.tsv`)
 
@@ -801,6 +1034,11 @@ python bin/predict.py \\
     (release_dir / "README.md").write_text(readme_md, encoding="utf-8")
 
 
+# ---------------------------------------------------------------------------
+# Main release orchestrator
+# ---------------------------------------------------------------------------
+
+
 def build_model_release(
     experiment_dir: Path,
     release_dir: Path,
@@ -816,6 +1054,9 @@ def build_model_release(
     taxid_model_dir: Path = PROJECT_ROOT / "models" / "taxid_autoencoder",
     cpu_env_prefix: Path = Path("/home/pdaasobrinho/.conda/envs/pprism_cpu"),
     propagation_method: str = "pure_minmax_triple",
+    model_format: str = "onnx",
+    compact_precision: str = "float16",
+    link_models: bool = False,
     overwrite: bool = False,
 ) -> Path:
     t0 = time.time()
@@ -841,9 +1082,10 @@ def build_model_release(
     print(f"=== Building {release_title} Release -> {release_dir} ===", flush=True)
     print(f"  Source experiment : {experiment_dir.name}", flush=True)
     print(f"  PLM encoder       : {plm_tag} ({plm_spec.hf_repo_id})", flush=True)
-    print(f"  Selected clusters : {selected_clusters} ({len(selected_clusters)} total)", flush=True)
+    print(f"  Model format      : {model_format}", flush=True)
+    print(f"  Selected clusters : {len(selected_clusters)} total", flush=True)
 
-    # 1. Copy minimal canonical inference Python files from `bin/` (no training/analysis code)
+    # 1. Copy minimal canonical inference Python files from `bin/`
     rel_bin = release_dir / "bin"
     for rel_path in RELEASE_CANONICAL_BIN_FILES:
         src_f = BIN_DIR / rel_path
@@ -878,34 +1120,39 @@ def build_model_release(
             shutil.copy2(item, dst_plm_dir / item.name)
     print(f"[3/6] Copied InterPro/TaxID autoencoders and PLM '{plm_tag}' -> {rel_models}", flush=True)
 
-    # 4. Copy pre-exported ONNX clusters if available, else convert into `<release_dir>/models/onnx_models/`
+    # 4. Prepare compact `.pbz` or `.onnx` cluster models in `<release_dir>/models/`
     obo_src = data_dir / "go-basic.obo"
     go_full_obo_src = data_dir / "go.obo"
-    onnx_out = rel_models / "onnx_models"
-    reuse_src = experiment_dir / "onnx_models"
-    if (reuse_src / "experiment_manifest.json").is_file() and all(
-        (reuse_src / cid / "metadata.json").is_file() for cid in selected_clusters
-    ):
-        onnx_out.mkdir(parents=True, exist_ok=True)
-        for cid in selected_clusters:
-            dst_c = onnx_out / cid
-            if dst_c.exists():
-                shutil.rmtree(dst_c)
-            shutil.copytree(reuse_src / cid, dst_c)
-        onnx_manifest = json.loads((reuse_src / "experiment_manifest.json").read_text(encoding="utf-8"))
-        print(f"[4/6] Reused {len(selected_clusters)} pre-exported ONNX meta-model(s) from {reuse_src} -> {onnx_out}", flush=True)
-    else:
-        _, onnx_manifest = convert_experiment_to_onnx(
+
+    if model_format == "pbz":
+        models_out = rel_models / "compact_models"
+        models_manifest = _prepare_compact_models_for_release(
             experiment_dir=experiment_dir,
-            output_dir=onnx_out,
+            compact_out=models_out,
+            selected_clusters=selected_clusters,
+            plm_tag=plm_tag,
+            plm_hf_repo=plm_spec.hf_repo_id,
             data_dir=data_dir,
             obo_path=obo_src,
-            clusters_filter=selected_clusters,
-            verify=False,
-            overwrite=False,
+            precision=compact_precision,
+            link_models=link_models,
         )
-        print(f"[4/6] Converted {len(selected_clusters)} ONNX cluster meta-model(s) -> {onnx_out}", flush=True)
-    _enrich_onnx_provenance_from_cluster_summaries(experiment_dir, onnx_out, selected_clusters)
+        mode_lbl = "hardlinked" if link_models else "copied"
+        print(
+            f"[4/6] Prepared {len(selected_clusters)} compact `.pbz` cluster(s) ({mode_lbl}) -> {models_out}",
+            flush=True,
+        )
+    else:
+        models_out = rel_models / "onnx_models"
+        models_manifest = _prepare_onnx_models_for_release(
+            experiment_dir=experiment_dir,
+            onnx_out=models_out,
+            selected_clusters=selected_clusters,
+            data_dir=data_dir,
+            obo_path=obo_src,
+        )
+
+    _enrich_model_provenance_from_cluster_summaries(experiment_dir, models_out, selected_clusters)
 
     # 5. Copy reference configs (`refs/`), build compact `taxid_lineages.parquet`, and compute `class_scores.tsv`
     rel_refs = release_dir / "refs"
@@ -918,7 +1165,6 @@ def build_model_release(
     if go_full_obo_src.is_file():
         shutil.copy2(go_full_obo_src, rel_refs / "go.obo")
 
-    # Deduplicate 574k-row `data/pddb2/taxid.tsv` into compact (~200 KB) `refs/taxid_lineages.parquet`
     tax_src_tsv = data_dir / "pddb2" / "taxid.tsv"
     if tax_src_tsv.is_file():
         (
@@ -932,7 +1178,7 @@ def build_model_release(
 
     df_class_scores = _compute_release_class_scores_tsv(
         experiment_dir=experiment_dir,
-        onnx_models_dir=onnx_out,
+        models_dir=models_out,
         cluster_ids=selected_clusters,
         data_dir=data_dir,
         obo_path=obo_src,
@@ -946,6 +1192,7 @@ def build_model_release(
     )
 
     # 6. Write small input examples, README instructions, and `release_manifest.json`
+    models_subdir = f"models/{models_out.name}"
     _write_small_input_examples(release_dir / "examples", data_dir=data_dir)
     _write_release_readme(
         release_dir=release_dir,
@@ -954,12 +1201,16 @@ def build_model_release(
         plm_tag=plm_tag,
         cluster_ids=selected_clusters,
         repo_readme_path=PROJECT_ROOT / "README.md",
+        model_format=model_format,
+        models_subdir=models_subdir,
     )
 
     manifest = {
         "release_name": release_dir.name,
         "release_line": release_line,
         "release_title": release_title,
+        "model_format": model_format,
+        "models_subdir": models_subdir,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source_experiment": experiment_dir.name,
         "plm_tag": plm_tag,
@@ -967,7 +1218,7 @@ def build_model_release(
         "default_propagation_method": propagation_method,
         "n_clusters": len(selected_clusters),
         "clusters": selected_clusters,
-        "tasks": onnx_manifest["tasks"],
+        "tasks": models_manifest["tasks"],
         "n_scored_classes": int(df_class_scores.height),
         "canonical_bin_files": list(RELEASE_CANONICAL_BIN_FILES),
         "entrypoint": "bin/predict.py",
@@ -981,6 +1232,11 @@ def build_model_release(
         flush=True,
     )
     return release_dir
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -998,6 +1254,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tasks", nargs="+", choices=["MF", "BP", "CC", "DEEPLOC"], default=None, help="Optional task subset")
     parser.add_argument("--propagation-method", type=str, default="stage2_integrative", help="Default GO propagation method packaged in release (`stage2_integrative` or `pure_minmax_triple`)")
     parser.add_argument("--cpu-env-prefix", type=Path, default=Path("/home/pdaasobrinho/.conda/envs/pprism_cpu"), help="Path to CPU Conda environment used to export environment.yml & requirements.txt")
+    parser.add_argument(
+        "--model-format",
+        choices=["onnx", "pbz"],
+        default="onnx",
+        help="Model format packaged in the release (`onnx` or compact `pbz`)",
+    )
+    parser.add_argument(
+        "--compact-precision",
+        choices=["float16", "float32", "int8"],
+        default="float16",
+        help="Precision used when exporting missing `.pbz` clusters",
+    )
+    parser.add_argument(
+        "--link-models",
+        action="store_true",
+        help="Hardlink `.pbz` files instead of copying (saves disk space on the same filesystem)",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite release directory if it already exists")
     return parser.parse_args(argv)
 
@@ -1015,10 +1288,12 @@ def main(argv: list[str] | None = None) -> Path:
         tasks=args.tasks,
         cpu_env_prefix=args.cpu_env_prefix,
         propagation_method=args.propagation_method,
+        model_format=args.model_format,
+        compact_precision=args.compact_precision,
+        link_models=args.link_models,
         overwrite=args.overwrite,
     )
 
 
 if __name__ == "__main__":
     main()
-

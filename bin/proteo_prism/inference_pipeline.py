@@ -80,7 +80,10 @@ def _first_existing(*candidates: Path) -> Path:
     return candidates[0]
 
 
-DEFAULT_ONNX_MODELS_DIR = ROOT_DIR / "models" / "onnx_models"
+DEFAULT_ONNX_MODELS_DIR = _first_existing(
+    ROOT_DIR / "models" / "compact_models",
+    ROOT_DIR / "models" / "onnx_models",
+)
 DEFAULT_PLM_MODELS_DIR = _first_existing(ROOT_DIR / "models" / "plm", ROOT_DIR / "data" / "plm_models")
 DEFAULT_INTERPRO_MODEL_DIR = ROOT_DIR / "models" / "interpro_autoencoder"
 DEFAULT_TAXID_MODEL_DIR = ROOT_DIR / "models" / "taxid_autoencoder"

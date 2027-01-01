@@ -707,7 +707,7 @@ def run_orchestrator_loop(
                     export_onnx=cfg.export_onnx,
                     remove_joblib_after_onnx=cfg.remove_joblib_after_onnx,
                     export_compact=cfg.export_compact,
-                    remove_joblib_after_onnx=cfg.remove_joblib_after_compact,
+                    remove_joblib_after_compact=cfg.remove_joblib_after_compact,
 
                 )
             print("✅ Experimento finalizado com sucesso (stats.json, figuras e relatório prontos)!\n")
